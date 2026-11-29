@@ -57,6 +57,7 @@ public partial class MainWindow : Window
     private string? expectedUpdateVersion;
     private string? renderedConversation;
     private bool followingLatest = true;
+    private Window? imageViewerWindow;
     private Conversations Conversations => relay!.Services.GetRequiredService<Conversations>();
 
     public MainWindow()
@@ -1491,8 +1492,10 @@ public partial class MainWindow : Window
             var viewer = new Image { Source = bitmap, Stretch = Stretch.Uniform };
             var dialog = new Window
             {
-                Title = "Image", Owner = this, Width = Math.Min(900, SystemParameters.WorkArea.Width),
-                Height = Math.Min(760, SystemParameters.WorkArea.Height), MinWidth = 360, MinHeight = 260,
+                Title = "Image", Owner = this,
+                Width = Math.Min(900, Math.Min(ActualWidth - 80, SystemParameters.WorkArea.Width)),
+                Height = Math.Min(760, Math.Min(ActualHeight - 80, SystemParameters.WorkArea.Height)),
+                MinWidth = 360, MinHeight = 260,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = panel
             };
             var expand = new Button { Content = "Expand", Margin = new Thickness(0, 0, 8, 10), Padding = new Thickness(12, 5, 12, 5) };
@@ -1511,7 +1514,7 @@ public partial class MainWindow : Window
             panel.Children.Add(actions);
             Grid.SetRow(viewer, 2);
             panel.Children.Add(viewer);
-            dialog.ShowDialog();
+            ShowOwnedImageWindow(dialog);
         }
         catch (Exception exception) { ErrorDisplay.Text = $"Image could not be viewed: {exception.Message}"; }
     }
@@ -1547,7 +1550,27 @@ public partial class MainWindow : Window
         panel.Children.Add(new TextBlock { Text = "This image format is not supported by the embedded desktop preview. Open it in the Windows default viewer.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0) });
         panel.Children.Add(open);
         dialog.Content = panel;
-        dialog.ShowDialog();
+        ShowOwnedImageWindow(dialog);
+    }
+
+    private void ShowOwnedImageWindow(Window viewer)
+    {
+        if (closing || !IsVisible) return;
+        imageViewerWindow?.Close();
+        imageViewerWindow = viewer;
+        void DismissOnOwnerClick(object sender, MouseButtonEventArgs e)
+        {
+            e.Handled = true;
+            viewer.Close();
+        }
+        MouseButtonEventHandler dismiss = DismissOnOwnerClick;
+        AddHandler(Mouse.PreviewMouseDownEvent, dismiss, handledEventsToo: true);
+        viewer.Closed += (_, _) =>
+        {
+            RemoveHandler(Mouse.PreviewMouseDownEvent, dismiss);
+            imageViewerWindow = null;
+        };
+        viewer.Show();
     }
 
     private static void OpenExternalImage(DisplayImage image, byte[] bytes)

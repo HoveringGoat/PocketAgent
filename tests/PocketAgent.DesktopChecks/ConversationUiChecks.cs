@@ -199,20 +199,52 @@ internal static class ConversationUiChecks
         Capture(editor, Path.Combine(variant, "edit-conversation.png"));
         editor.Close();
 
-        Window? viewer = null;
-        var close = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
-        close.Tick += (_, _) =>
+        foreach (var (width, height) in new[] { (800, 580), (1150, 820) })
         {
-            viewer = Application.Current.Windows.OfType<Window>().FirstOrDefault(candidate => candidate.Title == "Image");
-            if (viewer is null) return;
-            Capture(viewer, Path.Combine(variant, "image-viewer.png"));
-            viewer.Close();
-        };
-        close.Start();
-        try { imageButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); WaitFor(() => viewer is not null, "full image viewer"); }
-        finally { close.Stop(); }
+            window.Width = width;
+            window.Height = height;
+            window.UpdateLayout();
+            CheckImageDismissal(window, () => imageButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)),
+                Path.Combine(variant, $"image-viewer-{width}-{height}.png"), checkExpand: true);
+        }
+        var fallback = typeof(MainWindow).GetMethod("ShowUnsupportedImage", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        CheckImageDismissal(window, () => fallback.Invoke(window, [image.Images![0], "fixture", imageButton, "Tool screenshot", new byte[] { 0 }]),
+            Path.Combine(variant, "image-viewer-unsupported.png"), checkExpand: false);
         if (imageButton.Tag is not TextBlock { Text: "Viewed image: Tool screenshot" })
             throw new InvalidOperationException("Opening the thumbnail must show the decoded image and retain viewed state.");
+    }
+
+    private static void CheckImageDismissal(MainWindow owner, Action open, string screenshot, bool checkExpand)
+    {
+        Window? viewer = null;
+        var dismissed = false;
+        var leavesOwnerExposed = false;
+        var click = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        click.Tick += (_, _) =>
+        {
+            viewer = owner.OwnedWindows.OfType<Window>().FirstOrDefault(candidate => candidate.Title == "Image" && candidate.IsVisible);
+            if (viewer is null) return;
+            click.Stop();
+            viewer.UpdateLayout();
+            leavesOwnerExposed = viewer.ActualWidth < owner.ActualWidth && viewer.ActualHeight < owner.ActualHeight;
+            Capture(viewer, screenshot);
+            if (checkExpand)
+            {
+                var expand = Descendants(viewer).OfType<Button>().Single(button => Equals(button.Content, "Expand"));
+                expand.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                expand.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+            var args = new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                { RoutedEvent = Mouse.PreviewMouseDownEvent };
+            ((Button)owner.FindName("SettingsNavButton")).RaiseEvent(args);
+            dismissed = args.Handled && !viewer.IsVisible;
+            if (viewer.IsVisible) viewer.Close();
+        };
+        click.Start();
+        try { open(); WaitFor(() => viewer is not null, "full image viewer"); }
+        finally { click.Stop(); }
+        if (!leavesOwnerExposed) throw new InvalidOperationException("The image viewer must leave the main window exposed for click dismissal.");
+        if (!dismissed) throw new InvalidOperationException("Clicking the main window must dismiss the image viewer without activating the control underneath.");
     }
 
     private static bool NearBottom(ScrollViewer scroll) => scroll.ScrollableHeight - scroll.VerticalOffset < 1;

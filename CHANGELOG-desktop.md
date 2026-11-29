@@ -4,6 +4,10 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.53 - 2026-11-29
+
+- Dismiss the desktop image viewer by clicking back in the main window.
+
 ## 0.3.52 - 2026-11-29
 
 - Choose Enter, Shift+Enter, or the Send button to submit desktop prompts.

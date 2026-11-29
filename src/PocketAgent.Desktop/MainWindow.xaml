@@ -242,7 +242,7 @@
           </StackPanel>
         </StackPanel></ScrollViewer>
             </TabItem>
-            <TabItem Header="Network">
+            <TabItem x:Name="NetworkSettingsTab" Header="Network">
         <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="8" MaxWidth="760">
           <TextBlock Text="Listener IPv4 address / port"/><DockPanel><TextBox x:Name="PortSetting" DockPanel.Dock="Right" Width="90" Margin="10,5,0,12"/><TextBox x:Name="AddressSetting"/></DockPanel>
           <Button Content="Set up direct internet (IP + port)…" Click="SetupDirectInternet" HorizontalAlignment="Left"/>

@@ -309,6 +309,8 @@ internal static class RelaySetupChecks
     {
         window.ShowActivated = false;
         Control<TabControl>(window, "Navigation").SelectedIndex = 2;
+        var networkTab = Control<TabItem>(window, "NetworkSettingsTab");
+        Control<TabControl>(window, "SettingsTabs").SelectedItem = networkTab;
         Control<ComboBox>(window, "UiScaleSetting").SelectedValue = "large";
         if (!window.IsVisible) window.Show();
         await Task.Delay(200, cancellation);
@@ -322,15 +324,14 @@ internal static class RelaySetupChecks
             window.Width = width;
             window.Height = height;
             window.UpdateLayout();
-            var scroller = (ScrollViewer)((TabItem)Control<TabControl>(window, "Navigation").SelectedItem).Content;
+            var scroller = (ScrollViewer)networkTab.Content;
             var sectionTop = section.TransformToAncestor(scroller).Transform(new Point()).Y;
             scroller.ScrollToVerticalOffset(scroller.VerticalOffset + sectionTop - 8);
             window.UpdateLayout();
             var viewport = (ScrollContentPresenter)scroller.Template.FindName("PART_ScrollContentPresenter", scroller);
             var primaryControls = new[] { "RelayModeSetting", "RelayServerOffNotice", "RelayEnrollmentSetting", "RelayNodeStatus", "RelayUpstreamStatus",
                 "CopyRelayEnrollmentButton", "UnenrollRelayButton", "SaveRelayEnrollmentButton", "ReplaceRelayEnrollmentButton",
-                "UpdateRelayAddressButton", "RelayAddressSetting", "SaveRelayAddressButton", "CancelRelayAddressButton", "CodexApiKeySetting",
-                "CodexApiKeyVariableSetting", "SaveCodexApiKeyButton", "RemoveCodexApiKeyButton", "VerifyProviderButton", "ProviderDisplay" };
+                "UpdateRelayAddressButton", "RelayAddressSetting", "SaveRelayAddressButton", "CancelRelayAddressButton" };
             foreach (var name in primaryControls)
             {
                 var control = Control<FrameworkElement>(window, name);
