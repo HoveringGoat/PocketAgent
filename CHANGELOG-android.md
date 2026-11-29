@@ -4,6 +4,10 @@ This file covers the Android companion application.
 
 ## Unreleased
 
+## 0.4.18 - 2026-11-29
+
+- Build, sign, checksum, and publish Android releases through the protected GitHub Actions workflow.
+
 ## 0.4.17 - 2026-11-27
 
 - Retain debug APK artifacts for the three latest complete development builds.

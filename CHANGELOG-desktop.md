@@ -4,6 +4,10 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.51 - 2026-11-29
+
+- Make GitHub Actions the expected release build path while retaining the local release scripts.
+
 ## 0.3.50 - 2026-11-27
 
 - Retain installer artifacts for the three latest complete development builds.

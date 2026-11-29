@@ -10,6 +10,7 @@ param(
     [switch]$InstallPrerequisites,
     [switch]$UpdateExisting,
     [switch]$CommitChanges,
+    [switch]$CiSigning,
     [string]$Repository = 'HoveringGoat/PocketAgent',
     [string]$NotesFile
 )
@@ -317,6 +318,9 @@ Assert-SemanticVersion $Version
 if ($Publish -and $Target -eq 'All') {
     throw 'Publishing Target All is disabled. Publish Desktop and Android separately so each client receives its own update-channel release.'
 }
+if ($CiSigning -and $Target -ne 'Android') {
+    throw '-CiSigning is only valid for an Android release.'
+}
 if ($Target -in @('All', 'Desktop') -and $Version -ne $desktopVersion) {
     throw "Requested desktop release version $Version does not match Directory.Build.props version $desktopVersion. Update the desktop version, then rerun the release script."
 }
@@ -355,6 +359,7 @@ if ((Test-Path -LiteralPath $releaseDirectory) -and !$Clean) {
 
 $buildParameters = @{ Publish = $true; Target = $Target; Version = $Version }
 if ($SkipAndroid) { $buildParameters.SkipAndroid = $true }
+if ($CiSigning) { $buildParameters.CiSigning = $true }
 & (Join-Path $PSScriptRoot 'Build.ps1') @buildParameters
 if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
 

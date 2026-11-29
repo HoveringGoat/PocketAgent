@@ -4,6 +4,7 @@ param(
     [string]$GradleCommand,
     [string]$Version,
     [string]$SigningDirectory = $env:POCKETAGENT_ANDROID_SIGNING_DIRECTORY,
+    [switch]$CiSigning,
     [switch]$DebugOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -24,24 +25,49 @@ $tasks = if ($DebugOnly) { @(':app:assembleDebug', ':app:lintDebug') } else { @(
 if ($LASTEXITCODE -ne 0) { throw 'Android build or lint failed.' }
 if ($DebugOnly) { return }
 $version = $Version
-$signingDirectory = if ($SigningDirectory) {
-    [IO.Path]::GetFullPath($SigningDirectory)
-} elseif ($env:APPDATA) {
-    Join-Path $env:APPDATA 'PocketAgent/secrets/android-signing'
-} else {
-    throw 'APPDATA is unavailable. Set POCKETAGENT_ANDROID_SIGNING_DIRECTORY to the durable Android signing directory.'
-}
-$keystore = Join-Path $signingDirectory 'pocketagent.jks'
-$passwordFile = Join-Path $signingDirectory 'password.dpapi'
-if (!(Test-Path -LiteralPath $keystore)) {
-    throw "Android signing keystore was not found at $keystore. Restore the original pocketagent.jks or set POCKETAGENT_ANDROID_SIGNING_DIRECTORY; a replacement identity will not be generated automatically."
-}
-if (!(Test-Path -LiteralPath $passwordFile)) {
-    throw "Android signing password was not found at $passwordFile. Restore the DPAPI-protected password for the original key."
-}
-$securePassword = (Get-Content -LiteralPath $passwordFile -Raw).Trim() | ConvertTo-SecureString
-$env:POCKETAGENT_SIGNING_PASSWORD = [System.Net.NetworkCredential]::new('', $securePassword).Password
+$temporarySigningDirectory = $null
+$password = $null
 try {
+    if ($CiSigning) {
+        if (!$env:POCKETAGENT_ANDROID_KEYSTORE_B64) {
+            throw 'CI Android signing requires POCKETAGENT_ANDROID_KEYSTORE_B64.'
+        }
+        if (!$env:POCKETAGENT_ANDROID_SIGNING_PASSWORD) {
+            throw 'CI Android signing requires POCKETAGENT_ANDROID_SIGNING_PASSWORD.'
+        }
+
+        $temporaryRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+        $temporarySigningDirectory = Join-Path $temporaryRoot ('PocketAgent-android-signing-' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $temporarySigningDirectory | Out-Null
+        $signingDirectory = $temporarySigningDirectory
+        $keystore = Join-Path $signingDirectory 'pocketagent.jks'
+        try {
+            [IO.File]::WriteAllBytes($keystore, [Convert]::FromBase64String($env:POCKETAGENT_ANDROID_KEYSTORE_B64.Trim()))
+        } catch {
+            throw 'CI Android signing keystore data is not valid base64.'
+        }
+        $password = $env:POCKETAGENT_ANDROID_SIGNING_PASSWORD
+    } else {
+        $signingDirectory = if ($SigningDirectory) {
+            [IO.Path]::GetFullPath($SigningDirectory)
+        } elseif ($env:APPDATA) {
+            Join-Path $env:APPDATA 'PocketAgent/secrets/android-signing'
+        } else {
+            throw 'APPDATA is unavailable. Set POCKETAGENT_ANDROID_SIGNING_DIRECTORY to the durable Android signing directory.'
+        }
+        $keystore = Join-Path $signingDirectory 'pocketagent.jks'
+        $passwordFile = Join-Path $signingDirectory 'password.dpapi'
+        if (!(Test-Path -LiteralPath $keystore)) {
+            throw "Android signing keystore was not found at $keystore. Restore the original pocketagent.jks or set POCKETAGENT_ANDROID_SIGNING_DIRECTORY; a replacement identity will not be generated automatically."
+        }
+        if (!(Test-Path -LiteralPath $passwordFile)) {
+            throw "Android signing password was not found at $passwordFile. Restore the DPAPI-protected password for the original key."
+        }
+        $securePassword = (Get-Content -LiteralPath $passwordFile -Raw).Trim() | ConvertTo-SecureString
+        $password = [System.Net.NetworkCredential]::new('', $securePassword).Password
+    }
+
+    $env:POCKETAGENT_SIGNING_PASSWORD = $password
     $outputDirectory = Join-Path $projectRoot "artifacts/releases/$version/android"
     New-Item -ItemType Directory -Force -Path $outputDirectory | Out-Null
     $unsigned = Join-Path $androidProject 'app/build/outputs/apk/release/app-release-unsigned.apk'
@@ -59,4 +85,7 @@ try {
 } finally {
     Remove-Item Env:POCKETAGENT_SIGNING_PASSWORD -ErrorAction SilentlyContinue
     $password = $null
+    if ($temporarySigningDirectory -and (Test-Path -LiteralPath $temporarySigningDirectory)) {
+        Remove-Item -LiteralPath $temporarySigningDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

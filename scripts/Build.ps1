@@ -1,4 +1,4 @@
-param([switch]$Publish, [switch]$SkipAndroid, [string]$Version, [ValidateSet('All','Desktop','Android')][string]$Target = 'All')
+param([switch]$Publish, [switch]$SkipAndroid, [switch]$CiSigning, [string]$Version, [ValidateSet('All','Desktop','Android')][string]$Target = 'All')
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path $PSScriptRoot -Parent)
 $dotnetCommand = if (Test-Path '.tools/dotnet/dotnet.exe') { (Resolve-Path '.tools/dotnet/dotnet.exe').Path } else { 'dotnet' }
@@ -16,7 +16,9 @@ if ($LASTEXITCODE -ne 0) { throw '.NET dependency restore failed.' }
 if ($LASTEXITCODE -ne 0) { throw '.NET build failed.' }
 }
 if (!$SkipAndroid -and $Target -ne 'Desktop') {
-    & (Join-Path $PSScriptRoot 'Build-Android.ps1') -Version $Version
+    $androidParameters = @{ Version = $Version }
+    if ($CiSigning) { $androidParameters.CiSigning = $true }
+    & (Join-Path $PSScriptRoot 'Build-Android.ps1') @androidParameters
     if (!$?) { throw 'Android build failed.' }
 }
 if ($Publish -and $Target -ne 'Android') {
