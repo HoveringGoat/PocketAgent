@@ -6,6 +6,7 @@ const workflowPath = new URL('../.github/workflows/release.yml', import.meta.url
 const buildAndroidPath = new URL('../scripts/Build-Android.ps1', import.meta.url);
 const workflow = await readFile(workflowPath, 'utf8');
 const buildAndroid = await readFile(buildAndroidPath, 'utf8');
+const [, desktopJob, androidJob] = workflow.split(/^  (?:desktop|android):\r?$/m);
 
 test('release workflow is manually dispatched per platform and version', () => {
   assert.match(workflow, /workflow_dispatch:/);
@@ -18,17 +19,22 @@ test('release workflow is manually dispatched per platform and version', () => {
   assert.doesNotMatch(workflow, /-CommitChanges/);
 });
 
+test('each platform uses its own protected release environment', () => {
+  assert.match(desktopJob, /environment:\s+name: windows-release\b/);
+  assert.match(androidJob, /environment:\s+name: release\b/);
+  assert.doesNotMatch(desktopJob, /secrets\.ANDROID_/);
+});
+
 test('Android release secrets are scoped to the protected environment', () => {
-  assert.match(workflow, /environment:\s+name: release/);
   assert.match(
-    workflow,
+    androidJob,
     /POCKETAGENT_ANDROID_KEYSTORE_B64: \$\{\{ secrets\.ANDROID_KEYSTORE_B64 \}\}/,
   );
   assert.match(
-    workflow,
+    androidJob,
     /POCKETAGENT_ANDROID_SIGNING_PASSWORD: \$\{\{ secrets\.ANDROID_KEYSTORE_PASSWORD \}\}/,
   );
-  assert.match(workflow, /-CiSigning -Publish/);
+  assert.match(androidJob, /-CiSigning -Publish/);
 });
 
 test('CI signing material is temporary and cleaned after signing', () => {

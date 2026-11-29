@@ -131,8 +131,9 @@ manually dispatched for one platform and one version from `main` or `dev`; it
 does not create a release commit or push source changes. The selected source
 branch must already contain the requested version and matching changelog entry.
 
-The desktop job uses the hosted Windows runner and the automatic
-`GITHUB_TOKEN` with `contents: write` only for the GitHub release operation. The
+The desktop job waits for reviewer approval in the `windows-release`
+environment, then uses the hosted Windows runner and the automatic
+`GITHUB_TOKEN` with `contents: write` for publishing. The
 Android job uses the same runner, invokes `Release.ps1 -CiSigning`, and is
 attached to the protected `release` environment. Required environment approval
 is the boundary between an ordinary build and access to the long-lived Android
