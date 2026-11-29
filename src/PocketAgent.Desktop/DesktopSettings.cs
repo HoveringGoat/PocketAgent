@@ -3,6 +3,8 @@ using System.Text.Json;
 
 namespace PocketAgent.Desktop;
 
+public enum ComposerSendMode { Enter, ShiftEnter, ButtonOnly }
+
 public sealed class DesktopSettings
 {
     public HostSettings Host { get; set; } = new();
@@ -19,6 +21,8 @@ public sealed class DesktopSettings
     public double? WindowHeight { get; set; }
     public bool WindowMaximized { get; set; }
     public string UiScale { get; set; } = "comfortable";
+    public ComposerSendMode ComposerSend { get; set; } = ComposerSendMode.Enter;
+    public int ChatScrollSensitivity { get; set; } = 100;
     public static string DirectoryPath => Environment.GetEnvironmentVariable("POCKETAGENT_DESKTOP_DATA") is { Length: > 0 } configured ? Path.GetFullPath(configured) :
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PocketAgent");
     public static string FilePath => Path.Combine(DirectoryPath, "desktop.json");

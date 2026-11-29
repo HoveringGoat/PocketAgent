@@ -84,7 +84,10 @@
             <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid Grid.Row="0">
               <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-              <ScrollViewer x:Name="TranscriptScroll" Margin="0,8" ScrollChanged="TranscriptScrollChanged"><StackPanel x:Name="Transcript" TextElement.Foreground="#C1DAA6"/></ScrollViewer>
+              <ScrollViewer x:Name="TranscriptScroll" Margin="0,8" ScrollChanged="TranscriptScrollChanged"
+                            PreviewMouseWheel="ScrollTranscriptWheel" PreviewMouseDown="CancelTranscriptWheel" PreviewKeyDown="CancelTranscriptWheel">
+                <StackPanel x:Name="Transcript" TextElement.Foreground="#C1DAA6"/>
+              </ScrollViewer>
               <Button Grid.Row="1" x:Name="JumpToLatestButton" Content="Jump to latest ↓" AutomationProperties.Name="Jump to latest messages" Click="JumpToLatest" Visibility="Collapsed" HorizontalAlignment="Right" FontSize="12" Padding="8,4" Margin="0,0,14,4"/>
             </Grid>
             <!-- Native equivalent of conversation-meta: outside the transcript, immediately above input. -->
@@ -135,11 +138,42 @@
         </StackPanel></ScrollViewer>
       </TabItem>
       <TabItem Header="Settings">
-        <ScrollViewer><StackPanel Margin="20" MaxWidth="760" HorizontalAlignment="Left">
-          <TextBlock Text="Desktop setup" FontSize="24"/><TextBlock Text="Save settings while the server is stopped. Credentials stay on this computer." Margin="0,8,0,18"/>
-          <TextBlock x:Name="BuildDisplay" Foreground="#A7BAA7" Margin="0,0,0,14" TextWrapping="Wrap"/>
-          <TextBlock Text="Startup and updates" FontSize="20" Margin="0,10,0,4"/>
-          <TextBlock Text="Appearance" FontSize="20" Margin="0,10,0,4"/>
+        <DockPanel Margin="12">
+          <WrapPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+            <Button x:Name="SaveButton" Content="Save settings" Click="SaveSettings"/>
+            <Button Content="Open setup guide" Click="OpenGuide"/>
+            <TextBlock Text="Stop the server to save Network, Codex and Startup settings." VerticalAlignment="Center" Margin="4"/>
+          </WrapPanel>
+          <TabControl x:Name="SettingsTabs" AutomationProperties.Name="Settings categories">
+            <TabControl.Template>
+              <ControlTemplate TargetType="TabControl">
+                <DockPanel>
+                  <TabPanel DockPanel.Dock="Top" IsItemsHost="True" Margin="0,0,0,8"/>
+                  <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent"/>
+                </DockPanel>
+              </ControlTemplate>
+            </TabControl.Template>
+            <TabControl.ItemContainerStyle>
+              <Style TargetType="TabItem">
+                <Setter Property="Foreground" Value="#C1DAA6"/>
+                <Setter Property="Template">
+                  <Setter.Value>
+                    <ControlTemplate TargetType="TabItem">
+                      <Border x:Name="TabSurface" Background="#18271F" BorderBrush="#47604B" BorderThickness="1" Padding="12,7" Margin="0,0,4,0">
+                        <ContentPresenter ContentSource="Header" TextElement.Foreground="{TemplateBinding Foreground}"/>
+                      </Border>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="TabSurface" Property="Background" Value="#2A4734"/></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="TabSurface" Property="BorderBrush" Value="#C1DAA6"/></Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </Setter.Value>
+                </Setter>
+              </Style>
+            </TabControl.ItemContainerStyle>
+            <TabItem Header="Interface">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="8" MaxWidth="760">
+          <TextBlock Text="Appearance" FontSize="20" Margin="0,0,0,4"/>
           <TextBlock Text="Font and UI size"/>
           <ComboBox x:Name="UiScaleSetting" SelectedValuePath="Tag" SelectionChanged="UiScaleChanged" Padding="10" Margin="0,5,0,12">
             <ComboBoxItem Content="Compact (90%)" Tag="compact"/>
@@ -147,18 +181,41 @@
             <ComboBoxItem Content="Plus (110%)" Tag="plus"/>
             <ComboBoxItem Content="Large (120%)" Tag="large"/>
           </ComboBox>
+          <TextBlock Text="Composer" FontSize="20" Margin="0,10,0,4"/>
+          <TextBlock Text="Send shortcut"/>
+          <ComboBox x:Name="ComposerSendSetting" AutomationProperties.Name="Send shortcut" SelectionChanged="ComposerSendChanged" Margin="0,5,0,12">
+            <ComboBoxItem Content="Enter sends (default)"/>
+            <ComboBoxItem Content="Shift+Enter sends"/>
+            <ComboBoxItem Content="Send button only"/>
+          </ComboBox>
+          <TextBlock x:Name="ComposerShortcutHelp" Margin="0,0,0,12"/>
+          <TextBlock Text="Conversation history" FontSize="20" Margin="0,10,0,4"/>
+          <TextBlock Text="{Binding Value, ElementName=ChatScrollSensitivitySetting, StringFormat='Chat scroll sensitivity: {0:0}%'}"/>
+          <Slider x:Name="ChatScrollSensitivitySetting" AutomationProperties.Name="Chat scroll sensitivity percent"
+                  Minimum="25" Maximum="250" Value="100" TickFrequency="25" SmallChange="25" LargeChange="25"
+                  IsSnapToTickEnabled="True" ValueChanged="ChatScrollSensitivityChanged" Margin="0,6,0,8" MaxWidth="360" HorizontalAlignment="Stretch"/>
+          <TextBlock Text="Interface changes save automatically." Foreground="#A7BAA7"/>
+        </StackPanel></ScrollViewer>
+            </TabItem>
+            <TabItem Header="Startup &amp; Updates">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="8" MaxWidth="760">
+          <TextBlock x:Name="BuildDisplay" Foreground="#A7BAA7" Margin="0,0,0,14" TextWrapping="Wrap"/>
           <CheckBox x:Name="StartServerOnLaunchSetting" Content="Start server when PocketAgent opens"/>
           <CheckBox x:Name="LaunchOnWindowsStartupSetting" Content="Launch PocketAgent when I sign in to Windows"/>
           <CheckBox x:Name="CheckUpdatesOnStartupSetting" Content="Check for updates when PocketAgent starts"/>
           <CheckBox x:Name="CheckUpdatesPeriodicallySetting" Content="Check periodically while PocketAgent is running"/>
           <CheckBox x:Name="AutomaticUpdatesSetting" Content="Install updates automatically during a safe idle window"/>
-          <CheckBox x:Name="UpdateCodexExtensionOnStartupSetting" Content="Update the VS Code Codex extension when PocketAgent starts"/>
-           <CheckBox x:Name="HeartbeatSetting" Content="Send a hidden progress update every five minutes while a conversation is working"/>
           <TextBlock x:Name="UpdateStatus" Foreground="#A7BAA7" Margin="0,4,0,4" TextWrapping="Wrap"/>
           <ProgressBar x:Name="DesktopUpdateProgress" Height="5" Width="150" HorizontalAlignment="Left" Margin="0,0,0,4" IsIndeterminate="True" Visibility="Collapsed" AutomationProperties.Name="Checking for PocketAgent updates"/>
           <WrapPanel><Button x:Name="DesktopUpdateCheckButton" Content="Check for updates now" Click="CheckForUpdates"/><Button Content="View release notes" x:Name="UpdateNotesButton" Visibility="Collapsed" Click="ViewReleaseNotes"/><Button x:Name="DesktopUpdateInstallButton" Content="Download and install update" Click="InstallUpdate"/></WrapPanel>
-          <TextBlock Text="Default working folder (new conversations can choose another)"/><DockPanel><Button DockPanel.Dock="Right" Content="Browse…" Click="BrowseRepository"/><TextBox x:Name="RepositorySetting" MinWidth="430"/></DockPanel>
+        </StackPanel></ScrollViewer>
+            </TabItem>
+            <TabItem x:Name="CodexSettingsTab" Header="Codex">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="8" MaxWidth="760">
+          <TextBlock Text="Default working folder (new conversations can choose another)"/><DockPanel><Button DockPanel.Dock="Right" Content="Browse…" Click="BrowseRepository"/><TextBox x:Name="RepositorySetting"/></DockPanel>
           <TextBlock Text="Codex executable override (leave blank to prefer VS Code)"/><TextBox x:Name="CodexSetting"/><TextBlock x:Name="CodexResolved" Foreground="#A7BAA7" Margin="0,0,0,14" TextWrapping="Wrap"/>
+          <CheckBox x:Name="UpdateCodexExtensionOnStartupSetting"><TextBlock Text="Update the VS Code Codex extension when PocketAgent starts"/></CheckBox>
+          <CheckBox x:Name="HeartbeatSetting"><TextBlock Text="Send a hidden progress update every five minutes while a conversation is working"/></CheckBox>
           <TextBlock x:Name="CodexUpdateStatus" Foreground="#A7BAA7" Margin="0,0,0,4" TextWrapping="Wrap"/>
           <ProgressBar x:Name="CodexUpdateProgress" Height="5" Width="150" HorizontalAlignment="Left" Margin="0,0,0,4" IsIndeterminate="True" Visibility="Collapsed" AutomationProperties.Name="Codex extension update in progress"/>
           <Button x:Name="CodexUpdateCheckButton" Content="Check for Codex extension updates now" Click="CheckCodexExtensionUpdate" HorizontalAlignment="Left" Margin="0,0,0,14"/>
@@ -177,6 +234,16 @@
             <ComboBoxItem Content="Full access" Tag="full-access"/>
           </ComboBox>
           <TextBlock Text="Full access permits filesystem and network actions without command approvals. Save while stopped, then start the server. Applies to new and resumed PocketAgent conversations; managed restrictions remain authoritative." Foreground="#A7BAA7" Margin="0,0,0,16"/>
+          <WrapPanel><Button Content="Check Codex connection" Click="CheckProvider"/><Button x:Name="VerifyProviderButton" Content="Test inference access" Click="VerifyProvider"/><Button Content="Retry usage check" Click="RetryProviderUsage"/></WrapPanel>
+          <TextBlock x:Name="ProviderDisplay" Margin="0,12" Foreground="#C1DAA6" TextWrapping="Wrap"/>
+          <StackPanel x:Name="ProviderResolutionPanel" Visibility="Collapsed" Margin="0,4,0,0">
+            <TextBlock x:Name="ProviderResolutionText" Foreground="#F3B8A5" TextWrapping="Wrap"/>
+            <WrapPanel><Button Content="Open project access" Click="OpenProviderProject"/><Button Content="Open API keys" Click="OpenProviderKeys"/></WrapPanel>
+          </StackPanel>
+        </StackPanel></ScrollViewer>
+            </TabItem>
+            <TabItem Header="Network">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="8" MaxWidth="760">
           <TextBlock Text="Listener IPv4 address / port"/><DockPanel><TextBox x:Name="PortSetting" DockPanel.Dock="Right" Width="90" Margin="10,5,0,12"/><TextBox x:Name="AddressSetting"/></DockPanel>
           <Button Content="Set up direct internet (IP + port)…" Click="SetupDirectInternet" HorizontalAlignment="Left"/>
           <TextBlock Text="Direct internet HTTPS address (public IPv4 + external port)"/><TextBox x:Name="DirectOriginSetting"/>
@@ -239,13 +306,10 @@
               </Expander>
             </StackPanel>
           </StackPanel>
-          <WrapPanel><Button x:Name="SaveButton" Content="Save settings" Click="SaveSettings"/><Button Content="Check Codex connection" Click="CheckProvider"/><Button x:Name="VerifyProviderButton" Content="Test inference access" Click="VerifyProvider"/><Button Content="Retry usage check" Click="RetryProviderUsage"/><Button Content="Open setup guide" Click="OpenGuide"/></WrapPanel>
-          <TextBlock x:Name="ProviderDisplay" Margin="0,12" Foreground="#C1DAA6" TextWrapping="Wrap"/>
-          <StackPanel x:Name="ProviderResolutionPanel" Visibility="Collapsed" Margin="0,4,0,0">
-            <TextBlock x:Name="ProviderResolutionText" Foreground="#F3B8A5" TextWrapping="Wrap"/>
-            <WrapPanel><Button Content="Open project access" Click="OpenProviderProject"/><Button Content="Open API keys" Click="OpenProviderKeys"/></WrapPanel>
-          </StackPanel>
         </StackPanel></ScrollViewer>
+            </TabItem>
+          </TabControl>
+        </DockPanel>
       </TabItem>
     </TabControl>
     <TextBlock x:Name="ErrorDisplay" Grid.Row="2" Foreground="#F3B8A5" Margin="0,12,0,0" AutomationProperties.LiveSetting="Polite"/>

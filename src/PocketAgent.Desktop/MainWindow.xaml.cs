@@ -92,13 +92,21 @@ public partial class MainWindow : Window
         UpdateCodexExtensionOnStartupSetting.IsChecked = settings.UpdateCodexExtensionOnStartup;
         UiScaleSetting.SelectedValue = settings.UiScale;
         ApplyUiScale(settings.UiScale);
+        ComposerSendSetting.SelectedIndex = Enum.IsDefined(settings.ComposerSend) ? (int)settings.ComposerSend : 0;
+        ChatScrollSensitivitySetting.Value = Math.Clamp(settings.ChatScrollSensitivity, 25, 250);
+        UpdateComposerShortcutHelp();
+        transcriptWheelTimer.Tick += AnimateTranscriptWheel;
         HeartbeatSetting.IsChecked = settings.Host.EnableHeartbeats;
         AddressSetting.Text = settings.Host.ListenAddress;
         PortSetting.Text = settings.Host.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         CertificateSetting.Text = settings.Host.CertificatePath;
         DirectOriginSetting.Text = settings.Host.DirectOrigin;
         LoadRelaySetup();
-        if (settings.Host.RepositoryPath.Length == 0) Navigation.SelectedIndex = 2;
+        if (settings.Host.RepositoryPath.Length == 0)
+        {
+            SettingsTabs.SelectedItem = CodexSettingsTab;
+            Navigation.SelectedIndex = 2;
+        }
         ResolveCodex();
         UpdateNavigationButtons();
         timer.Tick += async (_, _) => { UpdateElapsedDisplay(); UpdateRelaySetup(); await Refresh(); };
@@ -229,6 +237,8 @@ public partial class MainWindow : Window
             WindowHeight = settings.WindowHeight,
             WindowMaximized = settings.WindowMaximized,
             UiScale = UiScaleSetting.SelectedValue as string ?? "comfortable",
+            ComposerSend = (ComposerSendMode)ComposerSendSetting.SelectedIndex,
+            ChatScrollSensitivity = (int)ChatScrollSensitivitySetting.Value,
             Host = new HostSettings
             {
                 RepositoryPath = RepositorySetting.Text.Trim(),
@@ -768,6 +778,7 @@ public partial class MainWindow : Window
         {
             if (!await ConfirmStop()) return;
             SaveWindowPlacement();
+            transcriptWheelTimer.Stop();
             timer.Stop(); await Shutdown(); closing = true;
             _ = Dispatcher.BeginInvoke(Close);
         });
@@ -998,8 +1009,13 @@ public partial class MainWindow : Window
                 if (row.Tag is TextBlock && row.Content is StackPanel panel && panel.Children[0] is Image preview)
                     preview.MaxHeight = PreviewHeight;
         var nearLatest = TranscriptScroll.ScrollableHeight - TranscriptScroll.VerticalOffset <= 40;
-        if (e.VerticalChange < 0 || e.VerticalChange > 0 && nearLatest)
-            followingLatest = nearLatest;
+        if (!transcriptWheelTimer.IsEnabled)
+        {
+            if (e.VerticalChange < 0 && e.ExtentHeightChange == 0 && e.ViewportHeightChange == 0)
+                followingLatest = false;
+            else if (e.VerticalChange > 0 && nearLatest)
+                followingLatest = true;
+        }
         if (followingLatest && !nearLatest) TranscriptScroll.ScrollToEnd();
         JumpToLatestButton.Visibility = renderedConversation is not null && !followingLatest && !nearLatest ? Visibility.Visible : Visibility.Collapsed;
         if (loadingHistory || selected is not { } id || conversation?.HistoryBefore is not { } before ||
@@ -1019,7 +1035,10 @@ public partial class MainWindow : Window
             _ = Dispatcher.BeginInvoke(() =>
             {
                 if (selected == id && !followingLatest)
+                {
+                    transcriptWheelTimer.Stop();
                     TranscriptScroll.ScrollToVerticalOffset(Math.Max(0, previousOffset + TranscriptScroll.ExtentHeight - previousExtent));
+                }
             }, DispatcherPriority.Loaded);
         }
         catch (Exception) { ErrorDisplay.Text = "Earlier messages could not be loaded. Scroll up again to retry."; }
@@ -1028,6 +1047,7 @@ public partial class MainWindow : Window
 
     private void JumpToLatest(object sender, RoutedEventArgs e)
     {
+        transcriptWheelTimer.Stop();
         followingLatest = true;
         TranscriptScroll.ScrollToEnd();
         JumpToLatestButton.Visibility = Visibility.Collapsed;
@@ -1158,7 +1178,20 @@ public partial class MainWindow : Window
     private async void ComposerKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key is (Key.Up or Key.Down) && MoveComposerCaretToBoundary(Composer, e.Key)) { e.Handled = true; return; }
-        if (e.Key == Key.Enter && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) { e.Handled = true; await Submit(); }
+        if (e.Key != Key.Enter) return;
+        var modifiers = Keyboard.Modifiers;
+        if (ShouldSendWithEnter(settings.ComposerSend, modifiers))
+        {
+            e.Handled = true;
+            if (!e.IsRepeat) await Submit();
+        }
+        else if (modifiers is ModifierKeys.Shift or ModifierKeys.Control)
+        {
+            e.Handled = true;
+            var caret = Composer.SelectionStart + Environment.NewLine.Length;
+            Composer.SelectedText = Environment.NewLine;
+            Composer.Select(caret, 0);
+        }
     }
     private static bool MoveComposerCaretToBoundary(TextBox composer, Key key)
     {
@@ -1247,6 +1280,7 @@ public partial class MainWindow : Window
     {
         if (renderedConversation != snapshot.Id)
         {
+            transcriptWheelTimer.Stop();
             renderedConversation = snapshot.Id;
             followingLatest = true;
             JumpToLatestButton.Visibility = Visibility.Collapsed;

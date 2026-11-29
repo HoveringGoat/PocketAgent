@@ -39,7 +39,7 @@ internal static class ConversationUiChecks
             window.Close();
             if (startupValue is not null) startup.SetValue("PocketAgent", startupValue, startupKind);
         }
-        Console.WriteLine("PASS desktop conversation layout, composer image paste and drop, scrolling, edit action, grouped activity, streamed Markdown and standalone image viewing.");
+        Console.WriteLine("PASS desktop conversation and Settings layouts, composer shortcuts and attachments, wheel scrolling, edit action, grouped activity, streamed Markdown and standalone image viewing.");
     }
 
     private static void CheckTranscript(MainWindow window, string root)
@@ -78,6 +78,7 @@ internal static class ConversationUiChecks
         window.Width = window.MinWidth;
         window.Height = window.MinHeight;
         window.Show();
+        CheckInterfaceSettings(window, variant);
         CheckComposerAttachment(window, snapshot, variant);
         CheckComposerFileDrop(window, variant);
         CheckComposerArrowNavigation(window);
@@ -107,6 +108,7 @@ internal static class ConversationUiChecks
         if (!Descendants(commandsPanel).OfType<TextBox>().Any(label => label.IsVisible && label.IsReadOnly && label.Text.Contains("output 1")))
             throw new InvalidOperationException("Each command in a group must independently reveal its output.");
         WaitFor(() => NearBottom(scroll), "live edge after expanding activity");
+        CheckWheelSensitivity(window, scroll, transcript);
         scroll.ScrollToVerticalOffset(80);
         WaitFor(() => jump.IsVisible, "history jump control", () => $"{scroll.VerticalOffset}/{scroll.ScrollableHeight}, {jump.Visibility}");
         var existingThumbnail = transcript.Children.OfType<Button>().Single(button => AutomationProperties.GetName(button) == "Open image: Tool screenshot");
@@ -389,6 +391,79 @@ internal static class ConversationUiChecks
             yield return child;
             foreach (var descendant in Descendants(child)) yield return descendant;
         }
+    }
+
+    private static void CheckInterfaceSettings(MainWindow window, string output)
+    {
+        var navigation = (TabControl)window.FindName("Navigation");
+        var tabs = (TabControl)window.FindName("SettingsTabs");
+        var shortcut = (ComboBox)window.FindName("ComposerSendSetting");
+        var sensitivity = (Slider)window.FindName("ChatScrollSensitivitySetting");
+        var shouldSend = typeof(MainWindow).GetMethod("ShouldSendWithEnter", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var modifiers = new[] { ModifierKeys.None, ModifierKeys.Shift, ModifierKeys.Control, ModifierKeys.Alt };
+        var expected = new[] { new[] { true, false, true, false }, [false, true, true, false], [false, false, false, false] };
+        navigation.SelectedIndex = 2;
+        foreach (var mode in Enum.GetValues<ComposerSendMode>())
+        {
+            shortcut.SelectedIndex = (int)mode;
+            for (var i = 0; i < modifiers.Length; i++)
+                if (!Equals(shouldSend.Invoke(null, [mode, modifiers[i]]), expected[(int)mode][i]))
+                    throw new InvalidOperationException($"Unexpected Enter behavior for {mode} and {modifiers[i]}.");
+            if (DesktopSettings.Load().ComposerSend != mode)
+                throw new InvalidOperationException($"Composer mode {mode} did not save immediately.");
+        }
+        shortcut.SelectedIndex = 0;
+        sensitivity.Value = 150;
+        if (DesktopSettings.Load().ChatScrollSensitivity != 150)
+            throw new InvalidOperationException("Chat scroll sensitivity did not save immediately.");
+        sensitivity.Value = 100;
+        foreach (var (width, height) in new[] { (800, 580), (1150, 820) })
+        {
+            window.Width = width;
+            window.Height = height;
+            foreach (TabItem tab in tabs.Items)
+            {
+                tabs.SelectedItem = tab;
+                var scroll = (ScrollViewer)tab.Content;
+                scroll.ScrollToTop();
+                window.UpdateLayout();
+                var bounds = tab.TransformToAncestor(window).TransformBounds(new Rect(tab.RenderSize));
+                if (!tab.IsVisible || bounds.Right > width || scroll.ViewportWidth <= 0 || scroll.ViewportHeight <= 0 ||
+                    scroll.ScrollableWidth > 0 || !((Button)window.FindName("SaveButton")).IsVisible)
+                    throw new InvalidOperationException($"Settings tab {tab.Header} is clipped at {width}x{height}.");
+                var name = tab.Header.ToString()!.Split(' ')[0].ToLowerInvariant();
+                Capture(window, Path.Combine(output, $"settings-{name}-{width}-{height}.png"));
+                if (scroll.ScrollableHeight > 0)
+                {
+                    scroll.ScrollToBottom();
+                    WaitFor(() => Math.Abs(scroll.ScrollableHeight - scroll.VerticalOffset) < 1, $"bottom of {tab.Header} settings");
+                    Capture(window, Path.Combine(output, $"settings-{name}-{width}-{height}-bottom.png"));
+                }
+            }
+        }
+        window.Width = window.MinWidth;
+        window.Height = window.MinHeight;
+        navigation.SelectedIndex = 0;
+        window.UpdateLayout();
+    }
+
+    private static void CheckWheelSensitivity(MainWindow window, ScrollViewer scroll, StackPanel transcript)
+    {
+        if (SystemParameters.WheelScrollLines <= 0) return;
+        var sensitivity = (Slider)window.FindName("ChatScrollSensitivitySetting");
+        var source = Descendants(transcript).OfType<TextBox>().First();
+        var animation = (DispatcherTimer)typeof(MainWindow).GetField("transcriptWheelTimer", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
+        foreach (var percent in new[] { 50, 150 })
+        {
+            scroll.ScrollToEnd();
+            WaitFor(() => NearBottom(scroll), "live edge before wheel input");
+            sensitivity.Value = percent;
+            var target = Math.Max(0, scroll.ScrollableHeight - SystemParameters.WheelScrollLines * 16 * percent / 100.0);
+            source.RaiseEvent(new MouseWheelEventArgs(Mouse.PrimaryDevice, Environment.TickCount, 120)
+                { RoutedEvent = Mouse.PreviewMouseWheelEvent });
+            WaitFor(() => !animation.IsEnabled && Math.Abs(scroll.VerticalOffset - target) < 0.5, $"wheel target at {percent}%");
+        }
+        sensitivity.Value = 100;
     }
 
     private static void WaitFor(Func<bool> condition, string name, Func<string>? details = null)

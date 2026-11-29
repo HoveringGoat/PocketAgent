@@ -95,7 +95,13 @@ On desktop or Android, open **Model and reasoning** on the conversation. The two
 
 Scroll up to read earlier messages while work continues and select **Jump to latest** to follow new output again. Expand an activity group to see the individual actions. Select text in messages, formatted agent replies, activity details, or conversation errors and press **Ctrl+C** to copy it. Select an image thumbnail to open the image at a larger size.
 
-In the desktop composer, Up on the first line moves the caret to that line's start, and Down on the last line moves it to that line's end. Arrows between interior lines retain normal multiline movement; Ctrl+Enter still sends.
+In the desktop composer, Up on the first line moves the caret to that line's start, and Down on the last line moves it to that line's end. Arrows between interior lines retain normal multiline movement.
+
+Under **Settings > Interface**, choose **Enter sends** (default), **Shift+Enter sends**, or **Send button only**. The other Enter shortcut inserts a new line. Ctrl+Enter sends in the first two modes and inserts a new line in Send button only mode. The Send button tooltip shows the current keys. Android keeps its existing composer behavior.
+
+**Chat scroll sensitivity** adjusts wheel travel in the desktop conversation history from 25% to 250% of the Windows wheel setting. At 100%, the app uses the normal wheel distance with eased motion. Windows' reduced animation preference disables easing. The composer has its own scrollbar. Interface preferences save immediately, including while the server is running.
+
+Desktop Settings groups the remaining controls under **Network** (listener, Wi-Fi, direct internet and relay), **Codex** (working folder, executable, credentials and permissions), and **Startup & Updates** (app launch and PocketAgent updates). Each tab scrolls independently. The shared Save settings button applies these changes while the server is stopped.
 
 The focused desktop conversation check uses the native WPF window and captures layouts at 800×580 and 1150×820 with Large scaling.
 

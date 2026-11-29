@@ -4,6 +4,12 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.52 - 2026-11-29
+
+- Choose Enter, Shift+Enter, or the Send button to submit desktop prompts.
+- Adjust conversation scroll sensitivity and use smoother wheel scrolling.
+- Group desktop Settings into Interface, Network, Codex, and Startup & Updates tabs.
+
 ## 0.3.51 - 2026-11-29
 
 - Make GitHub Actions the expected release build path while retaining the local release scripts.
