@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json.Serialization;
 
 namespace PocketAgent;
 
@@ -13,15 +14,31 @@ public sealed class HostSettings
     public string CertificatePath { get; set; } = "";
     public string CodexExecutable { get; set; } = "";
     public string CodexExtensionsDirectory { get; set; } = "";
+    public string CodexApiKeyEnvironmentVariable { get; set; } = "OPENAI_API_KEY";
+    public bool CodexApiKeyOverride { get; set; }
+    [JsonIgnore]
+    public string? CodexApiKey { get; set; }
     public string PublicOrigin { get; set; } = "";
     public string DirectOrigin { get; set; } = "";
     public bool PinnedCertificate { get; set; }
     public bool EnableHeartbeats { get; set; } = true;
     public string PermissionMode { get; set; } = "inherit";
     public string[] CodexArguments { get; set; } = [];
+    public RelaySettings Relay { get; set; } = new();
     public bool UseHttps => CertificatePath.Length > 0;
     public string Origin => $"{(UseHttps ? "https" : "http")}://{ListenAddress}:{Port}";
     public string ClientOrigin => DirectOrigin.Length > 0 ? DirectOrigin : PublicOrigin.Length > 0 ? PublicOrigin : Origin;
+
+    public HostSettings WithLoopbackHttpListener()
+    {
+        var local = (HostSettings)MemberwiseClone();
+        local.ListenAddress = IPAddress.Loopback.ToString();
+        local.CertificatePath = "";
+        local.PinnedCertificate = false;
+        local.PublicOrigin = "";
+        local.DirectOrigin = "";
+        return local;
+    }
 
     public void Validate(bool requireRepository = true, bool creatingCertificate = false)
     {
@@ -43,7 +60,9 @@ public sealed class HostSettings
             if (!Uri.TryCreate(DirectOrigin, UriKind.Absolute, out var direct) || direct.Scheme != "https" ||
                 direct.UserInfo.Length > 0 || direct.AbsolutePath != "/" || direct.Query.Length > 0 || direct.Fragment.Length > 0 || direct.Port is < 1 or > 65535 ||
                 !IPAddress.TryParse(direct.Host, out var publicIp) || !IsPublicIPv4(publicIp))
-                throw new InvalidOperationException("Direct internet address must be https://<public-IPv4>:<external-port> without a path or credentials. Use your router's WAN address, not a private or carrier-grade NAT address.");
+                throw new InvalidOperationException("Direct internet address must be https://<public-IPv4>:<listener-port> without a path or credentials. Use your router's WAN address, not a private or carrier-grade NAT address.");
+            if (direct.Port != Port)
+                throw new InvalidOperationException($"Direct internet port {direct.Port} must match the PocketAgent listener port {Port}. This setup does not assume router port translation.");
             if (PublicOrigin.Length > 0 || !UseHttps && !creatingCertificate)
                 throw new InvalidOperationException("Direct internet requires a server certificate and cannot be combined with proxy/tunnel mode.");
             DirectOrigin = direct.GetLeftPart(UriPartial.Authority);
@@ -63,6 +82,18 @@ public sealed class HostSettings
             RepositoryPath = Path.GetFullPath(RepositoryPath);
         if (CodexArguments.Length == 0)
             CodexArguments = ["app-server", "--listen", "stdio://"];
+        if (string.IsNullOrWhiteSpace(CodexApiKeyEnvironmentVariable) ||
+            !System.Text.RegularExpressions.Regex.IsMatch(CodexApiKeyEnvironmentVariable, "^[A-Za-z_][A-Za-z0-9_]*$"))
+            throw new InvalidOperationException("The Codex API-key environment variable must be a valid environment variable name.");
+        if (Relay.Enabled && (!Guid.TryParse(Relay.HostId, out var relayHostId) || relayHostId == Guid.Empty || string.IsNullOrWhiteSpace(Relay.HostToken)))
+            throw new InvalidOperationException("Relay.HostId and Relay.HostToken are required when relay mode is enabled.");
+        if (Relay.ConnectsUpstream && !string.IsNullOrWhiteSpace(Relay.UpstreamUrl))
+        {
+            if (!Guid.TryParse(Relay.RemoteHostId, out var remoteHostId) || remoteHostId == Guid.Empty || string.IsNullOrWhiteSpace(Relay.RemoteHostToken))
+                throw new InvalidOperationException("Relay.UpstreamUrl, Relay.RemoteHostId and Relay.RemoteHostToken must describe a valid relay enrollment.");
+            _ = RelaySessionKey.Parse(Relay.SessionKey);
+            Relay.UpstreamUrl = RelayEnrollment.ValidateEndpoint(Relay.UpstreamUrl, Relay.UpstreamCertificatePin).AbsoluteUri;
+        }
     }
 
     public static bool IsPublicIPv4(IPAddress address)
@@ -78,6 +109,24 @@ public sealed class HostSettings
         var bytes = address.GetAddressBytes();
         return bytes[0] == 10 || (bytes[0] == 172 && bytes[1] is >= 16 and <= 31) || (bytes[0] == 192 && bytes[1] == 168);
     }
+}
+
+public sealed class RelaySettings
+{
+    public bool Enabled { get; set; }
+    public bool? UpstreamEnabled { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool ConnectsUpstream => UpstreamEnabled ?? !string.IsNullOrWhiteSpace(UpstreamUrl);
+    public string HostId { get; set; } = "";
+    public string HostToken { get; set; } = "";
+    public string ClientId { get; set; } = "";
+    public string ClientToken { get; set; } = "";
+    public string NodeSessionKey { get; set; } = "";
+    public string UpstreamUrl { get; set; } = "";
+    public string UpstreamCertificatePin { get; set; } = "";
+    public string RemoteHostId { get; set; } = "";
+    public string RemoteHostToken { get; set; } = "";
+    public string SessionKey { get; set; } = "";
 }
 
 public static class CertificateSetup

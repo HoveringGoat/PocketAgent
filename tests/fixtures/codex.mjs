@@ -5,6 +5,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const path = process.env.POCKETAGENT_FIXTURE_STATE;
+const deferEmptyThreads = process.env.POCKETAGENT_FIXTURE_DEFER_EMPTY_THREADS === '1';
 const threads = path && existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
 const pending = new Map();
 const permissionMode = process.env.POCKETAGENT_EXPECT_PERMISSION_MODE ?? 'inherit';
@@ -30,7 +31,13 @@ function checkPermissions(params, turn = false) {
 }
 const write = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const save = () => {
-  if (path) writeFileSync(path, JSON.stringify(threads));
+  if (!path) return;
+  const durable = deferEmptyThreads
+    ? Object.fromEntries(
+        Object.entries(threads).filter(([, thread]) => thread.name || thread.turns.length),
+      )
+    : threads;
+  writeFileSync(path, JSON.stringify(durable));
 };
 const notify = (method, params) => write({ method, params });
 const complete = (threadId, status = 'completed') => {
@@ -47,6 +54,15 @@ const complete = (threadId, status = 'completed') => {
     });
   save();
   notify('turn/completed', { threadId, turn });
+};
+const completeWithoutItems = (threadId) => {
+  const thread = threads[threadId];
+  const turn = thread.turns.at(-1);
+  turn.status = 'completed';
+  turn.completedAt = Math.floor(Date.now() / 1000);
+  turn.durationMs = Math.max(0, Date.now() - turn.startedAt * 1000);
+  save();
+  notify('turn/completed', { threadId, turn: { ...turn, items: [] } });
 };
 
 createInterface({ input: process.stdin }).on('line', (line) => {
@@ -75,17 +91,24 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           process.env.POCKETAGENT_FIXTURE_SIGNED_OUT === '1'
             ? null
             : {
-                type: 'chatgpt',
+                type: process.env.POCKETAGENT_FIXTURE_AUTH_TYPE ?? 'chatgpt',
                 email: 'private-test-account@example.com',
                 id: 'private-account-id',
               },
-        requiresOpenaiAuth: true,
+        requiresOpenaiAuth: process.env.POCKETAGENT_FIXTURE_AUTH_TYPE === 'apiKey' ? false : true,
       });
       break;
     case 'config/read':
       reply({ config: { model: 'gpt-6.1-sol', model_provider: null } });
       break;
     case 'account/rateLimits/read':
+      if (process.env.POCKETAGENT_FIXTURE_USAGE_CHATGPT_ONLY === '1') {
+        write({
+          id: request.id,
+          error: { code: -32601, message: 'Codex: chatgpt authentication required to read rate limits' },
+        });
+        break;
+      }
       if (process.env.POCKETAGENT_FIXTURE_USAGE_UNSUPPORTED === '1') {
         write({
           id: request.id,
@@ -136,7 +159,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
               data: [
                 {
                   model: 'gpt-6-astra',
-                  displayName: 'GPT-6 Astra',
+                  displayName:
+                    process.env.POCKETAGENT_FIXTURE_LONG_MODEL_NAME === '1'
+                      ? 'GPT-6 Astra for long-running software development and reasoning tasks'
+                      : 'GPT-6 Astra',
                   isDefault: true,
                   defaultReasoningEffort: 'high',
                   supportedReasoningEfforts: [
@@ -190,6 +216,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'thread/list':
       reply({ data: Object.values(threads), nextCursor: null });
       break;
+    case 'thread/name/set': {
+      const thread = threads[params.threadId];
+      if (!thread || !params.name?.trim()) throw new Error('Expected a valid thread and name.');
+      thread.name = params.name;
+      save();
+      reply({});
+      break;
+    }
     case 'thread/read':
       if (!threads[params.threadId]) {
         write({ id: request.id, error: { code: -32000, message: 'thread not loaded' } });
@@ -206,11 +240,21 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       break;
     case 'turn/start': {
       checkPermissions(params, true);
+      if (process.env.POCKETAGENT_FIXTURE_PROJECT_ERROR === '1') {
+        write({
+          id: request.id,
+          error: {
+            code: -32000,
+            message: 'Unexpected status 401 unauthorized: you do not have access to the project tied to the API key.',
+          },
+        });
+        break;
+      }
       const threadId = params.threadId;
       const thread = threads[threadId];
       if (params.cwd !== thread.cwd) throw new Error('Turn started in the wrong folder.');
       thread.model = params.model;
-      const text = params.input[0].text;
+      const text = params.input.find((item) => item.type === 'text')?.text ?? '';
       const turn = {
         id: randomUUID(),
         startedAt: Math.floor(Date.now() / 1000),
@@ -246,6 +290,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }
       reply({ turn });
       notify('turn/started', { threadId, turn });
+      if (process.env.POCKETAGENT_FIXTURE_PROJECT_ERROR_AFTER_ACCEPT === '1') {
+        setTimeout(() => {
+          turn.status = 'failed';
+          turn.error = { message: 'Unexpected status 401 unauthorized: you do not have access to the project tied to the API key.' };
+          notify('turn/completed', { threadId, turn });
+        }, 20);
+        break;
+      }
+      if (text === 'pocketagent-inference-check') {
+        setTimeout(() => completeWithoutItems(threadId), 20);
+        break;
+      }
       if (text === 'drop') {
         setTimeout(() => process.exit(0), 100);
         break;
@@ -269,6 +325,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         };
         if (text === 'unicode:focus') setTimeout(deliver, 1200);
         else deliver();
+        break;
+      }
+      if (text === 'completed-item') {
+        const item = {
+          id: randomUUID(),
+          type: 'agentMessage',
+          text: 'Reply delivered as a completed item.',
+        };
+        reply({ turn });
+        setTimeout(() => {
+          turn.items.push(item);
+          notify('item/completed', { threadId, turnId: turn.id, item });
+          completeWithoutItems(threadId);
+        }, 20);
         break;
       }
       if (text === 'image') {

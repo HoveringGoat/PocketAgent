@@ -7,7 +7,10 @@ public sealed record DisplayImage(string Id, string Source, string AltText, stri
 public sealed record DisplayItem(string Id, string Type, string Text, string Detail, string Status, DateTimeOffset? Timestamp = null, string? ClientMessageId = null, DisplayImage[]? Images = null);
 public sealed record PendingRequest(string Id, string Method, JsonElement Parameters, string[] Decisions, bool Supported);
 public sealed record ConversationSummary(string Id, string Title, DateTimeOffset CreatedAt, string Status, string Repository, string WorkingDirectory, string HostName, string? Model, bool Archived, string? ReasoningEffort = null, bool Pinned = false, DateTimeOffset? LastMessageAt = null);
-public sealed record ConversationSnapshot(string Id, string Title, string Status, string? ActiveTurnId, DisplayItem[] Items, PendingRequest[] Requests, string? Error, string Repository, string WorkingDirectory, string HostName, string PermissionMode, string? SandboxMode, string? ApprovalPolicy, DateTimeOffset? ActiveTurnStartedAt, long? LastWorkDurationMs, string? Model, bool Archived, string? ReasoningEffort = null, bool HistoryTruncated = false, string? HistoryBefore = null, bool Pinned = false, DateTimeOffset? LastMessageAt = null);
+public sealed record ConversationSnapshot(string Id, string Title, string Status, string? ActiveTurnId, DisplayItem[] Items, PendingRequest[] Requests, string? Error, string Repository, string WorkingDirectory, string HostName, string PermissionMode, string? SandboxMode, string? ApprovalPolicy, DateTimeOffset? ActiveTurnStartedAt, long? LastWorkDurationMs, string? Model, bool Archived, string? ReasoningEffort = null, bool HistoryTruncated = false, string? HistoryBefore = null, bool Pinned = false, DateTimeOffset? LastMessageAt = null)
+{
+    public bool SupportsImageAttachments => true;
+}
 public sealed record ConversationHistoryPage(DisplayItem[] Items, bool HasMore, string? Before);
 public sealed record AnswerRequest(string? Decision, Dictionary<string, string[]>? Answers);
 
@@ -28,6 +31,8 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         public string? ActiveTurnId { get; set; }
         public string? Error { get; set; }
         public bool Resumed { get; set; }
+        public string? EffectiveModel { get; set; }
+        public string? EffectiveEffort { get; set; }
         public string? SandboxMode { get; set; }
         public string? ApprovalPolicy { get; set; }
         public DateTimeOffset? ActiveTurnStartedAt { get; set; }
@@ -37,7 +42,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         public string? ActivePrompt { get; set; }
         public string? SourceDeviceId { get; set; }
         public string? ScheduledMessageId { get; set; }
-        public Queue<(string Id, string Text)> ClientMessages { get; } = [];
+        public Queue<(string Id, string Text, bool HasImage)> ClientMessages { get; } = [];
         public Queue<string> HiddenPrompts { get; } = [];
         public DateTimeOffset? HeartbeatDueAt { get; set; }
         public SemaphoreSlim Gate { get; } = new(1, 1);
@@ -46,9 +51,34 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
     }
 
     private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly object turnAdmission = new();
+    private int turnsStarting;
+    private bool restarting;
     private readonly Dictionary<string, State> states = [];
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<State>> readHydrations = [];
     private long lastPublished;
+
+    public static bool IsActiveStatus(string status) => status is "running" or "awaiting-input" or "starting" or "uncertain";
+
+    public async Task<bool> TryPrepareIdleRestart()
+    {
+        if (!await gate.WaitAsync(0)) return false;
+        try
+        {
+            lock (turnAdmission)
+            {
+                if (restarting || turnsStarting != 0 || states.Values.Any(state => IsActiveStatus(state.Status))) return false;
+                restarting = true;
+                return true;
+            }
+        }
+        finally { gate.Release(); }
+    }
+
+    private void RequireAcceptingWork()
+    {
+        if (restarting) throw new ApiException(409, "PocketAgent is restarting to use the updated Codex version. Try again when the server is back.");
+    }
 
     public async Task<ConversationSummary[]> List(bool archived = false, string? deviceId = null)
     {
@@ -71,6 +101,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await gate.WaitAsync();
         try
         {
+            RequireAcceptingWork();
             if (string.IsNullOrWhiteSpace(title))
             {
                 var baseName = Path.GetFileName(Path.TrimEndingDirectorySeparator(directory));
@@ -80,22 +111,68 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                 title = baseName;
                 for (var suffix = 2; existing.Contains(title); suffix++) title = $"{baseName} · {suffix}";
             }
-            await codex.EnsureStarted();
-            // Model selection belongs to this conversation; reviewer and permission selection remain desktop-owned.
-            var parameters = CodexPermissions.Apply(settings, new { cwd = directory });
-            if (model is not null) parameters["model"] = model;
-            var result = await codex.Request("thread/start", parameters);
-            var thread = result.GetProperty("thread");
-            var id = thread.Text("id");
-            if (id.Length == 0)
-                throw new ApiException(502, "Codex returned a thread without an ID.");
-            store.SaveConversation(id, title.Trim(), directory, model, reasoningEffort, deviceId);
-            var state = new State(new(id, title.Trim(), DateTimeOffset.UtcNow, directory, model, false, reasoningEffort)) { Resumed = true };
+            title = title.Trim();
+            var (id, result) = await StartNamedThread(title, directory, model);
+            store.SaveConversation(id, title, directory, model, reasoningEffort, deviceId);
+            var state = new State(new(id, title, DateTimeOffset.UtcNow, directory, model, false, reasoningEffort)) { Resumed = true };
             CapturePermissions(state, result);
+            await ResolveModelSelection(state, result);
             states[id] = state;
             return Snapshot(state);
         }
         finally { gate.Release(); await publisher.Changed(); }
+    }
+
+    private async Task<(string Id, JsonElement Response)> StartNamedThread(string title, string directory, string? model)
+    {
+        await codex.EnsureStarted();
+        // Model selection belongs to this conversation; reviewer and permission selection remain desktop-owned.
+        var parameters = CodexPermissions.Apply(settings, new { cwd = directory });
+        if (model is not null) parameters["model"] = model;
+        var response = await codex.Request("thread/start", parameters);
+        var id = response.Field("thread").Text("id");
+        if (id.Length == 0)
+            throw new ApiException(502, "Codex returned a thread without an ID.");
+        // Naming writes the empty thread's metadata so Codex can reopen it even before its first turn.
+        await codex.Request("thread/name/set", new { threadId = id, name = title });
+        return (id, response);
+    }
+
+    public async Task<ConversationSnapshot> Reset(string id, string? deviceId = null)
+    {
+        RequireAccess(id, deviceId);
+        var oldState = await GetState(id).ConfigureAwait(false);
+        string? newId = null;
+        await gate.WaitAsync();
+        try
+        {
+            await oldState.Gate.WaitAsync();
+            try
+            {
+                RequireUnarchived(oldState);
+                RequireIdle(oldState);
+                RequireAcceptingWork();
+                var (replacementId, result) = await StartNamedThread(
+                    oldState.Reference.Title, oldState.Reference.WorkingDirectory, oldState.Reference.Model);
+
+                store.ResetConversation(id, replacementId, oldState.Reference);
+                newId = replacementId;
+                oldState.Reference = oldState.Reference with { Archived = true };
+                var newState = new State(new(replacementId, oldState.Reference.Title, DateTimeOffset.UtcNow, oldState.Reference.WorkingDirectory,
+                    oldState.Reference.Model, false, oldState.Reference.ReasoningEffort, oldState.Reference.Pinned)) { Resumed = true };
+                CapturePermissions(newState, result);
+                await ResolveModelSelection(newState, result);
+                states[replacementId] = newState;
+                return Snapshot(newState);
+            }
+            finally { oldState.Gate.Release(); }
+        }
+        finally
+        {
+            gate.Release();
+            await publisher.Changed(id);
+            if (newId is not null) await publisher.Changed(newId);
+        }
     }
 
     public async Task<ConversationSnapshot> Get(string id, string? deviceId = null)
@@ -144,7 +221,18 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         var state = await GetState(id).ConfigureAwait(false);
         await state.Gate.WaitAsync().ConfigureAwait(false);
         string workingDirectory;
-        try { workingDirectory = state.Reference.WorkingDirectory; }
+        try
+        {
+            workingDirectory = state.Reference.WorkingDirectory;
+            if (source.StartsWith(MessageImage.ReferencePrefix, StringComparison.Ordinal))
+            {
+                var imageId = source[MessageImage.ReferencePrefix.Length..];
+                var image = state.Items.Where(item => item.Type == "userMessage")
+                    .SelectMany(item => item.Images ?? [])
+                    .FirstOrDefault(image => image.Id == imageId && IsEmbeddedImage(image));
+                source = image?.Source ?? throw new ApiException(404, "That attachment is no longer available.");
+            }
+        }
         finally { state.Gate.Release(); }
 
         if (source.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
@@ -286,12 +374,34 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         try
         {
             RequireUnarchived(state); RequireIdle(state);
-            await ValidateModel(model);
-            store.SetModel(id, model);
-            var supported = (await diagnostics.Models()).First(option => option.Model == model).SupportedReasoningEfforts;
-            var reasoning = state.Reference.ReasoningEffort is not null && supported.Contains(state.Reference.ReasoningEffort, StringComparer.OrdinalIgnoreCase) ? state.Reference.ReasoningEffort : null;
-            if (reasoning is null && state.Reference.ReasoningEffort is not null) store.SetReasoningEffort(id, null);
-            state.Reference = state.Reference with { Model = model, ReasoningEffort = reasoning };
+            var option = await ValidateModel(model);
+            var previous = state.Reference.ReasoningEffort;
+            var effort = previous is not null && option.SupportedReasoningEfforts.Contains(previous, StringComparer.OrdinalIgnoreCase) ? previous : null;
+            store.SetModelSelection(id, model, effort);
+            state.Reference = state.Reference with { Model = model, ReasoningEffort = effort };
+            await ResolveModelSelection(state, default);
+            return Snapshot(state);
+        }
+        finally { state.Gate.Release(); await publisher.Changed(id); }
+    }
+
+    public async Task<ConversationSnapshot> SetModelSelection(string id, string model, string? effort, string? deviceId = null)
+    {
+        RequireAccess(id, deviceId);
+        var state = await GetState(id);
+        await state.Gate.WaitAsync();
+        try
+        {
+            RequireUnarchived(state);
+            RequireIdle(state);
+            var option = await ValidateModel(model);
+            if (effort is not null && !string.Equals(effort, NonEmpty(option.DefaultReasoningEffort), StringComparison.OrdinalIgnoreCase) &&
+                !option.SupportedReasoningEfforts.Contains(effort, StringComparer.OrdinalIgnoreCase))
+                throw new ApiException(400, "Choose a reasoning effort supported by the selected model.");
+            store.SetModelSelection(id, model, effort);
+            state.Reference = state.Reference with { Model = model, ReasoningEffort = effort };
+            state.EffectiveModel = model;
+            state.EffectiveEffort = NonEmpty(option.DefaultReasoningEffort);
             return Snapshot(state);
         }
         finally { state.Gate.Release(); await publisher.Changed(id); }
@@ -308,6 +418,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
             if (effort is not null) await ValidateReasoning(state.Reference.Model, effort);
             store.SetReasoningEffort(id, effort);
             state.Reference = state.Reference with { ReasoningEffort = effort };
+            await ResolveModelSelection(state, default);
             return Snapshot(state);
         }
         finally { state.Gate.Release(); await publisher.Changed(id); }
@@ -392,12 +503,30 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         finally { state.Gate.Release(); await publisher.Changed(id); }
     }
 
-    public async Task StartTurn(string id, string text, string? expectedTurnId = null, string? sourceDeviceId = null, string? scheduledMessageId = null, string? clientMessageId = null)
+    public Task StartTurn(string id, string text, string? expectedTurnId = null, string? sourceDeviceId = null, string? scheduledMessageId = null, string? clientMessageId = null) =>
+        StartTurnWithInput(id, text, expectedTurnId, sourceDeviceId, scheduledMessageId, clientMessageId);
+
+    internal async Task StartTurnWithInput(string id, string text, string? expectedTurnId, string? sourceDeviceId, string? scheduledMessageId = null, string? clientMessageId = null, string? imageUrl = null)
+    {
+        lock (turnAdmission)
+        {
+            RequireAcceptingWork();
+            turnsStarting++;
+        }
+        try { await StartTurnCore(id, text, expectedTurnId, sourceDeviceId, scheduledMessageId, clientMessageId, imageUrl); }
+        finally { lock (turnAdmission) turnsStarting--; }
+    }
+
+    private async Task StartTurnCore(string id, string text, string? expectedTurnId, string? sourceDeviceId, string? scheduledMessageId, string? clientMessageId, string? imageUrl)
     {
         RequireAccess(id, sourceDeviceId);
-        if (string.IsNullOrWhiteSpace(text) || text.Length > 32_000)
+        if ((imageUrl is null && string.IsNullOrWhiteSpace(text)) || text.Length > 32_000)
             throw new ApiException(400, "Messages must contain 1–32,000 characters.");
         var state = await GetState(id);
+        if (imageUrl is not null && string.IsNullOrWhiteSpace(text)) text = "";
+        var input = new List<object>(2);
+        if (text.Length > 0) input.Add(new { type = "text", text, text_elements = Array.Empty<object>() });
+        if (imageUrl is not null) input.Add(new { type = "image", url = imageUrl });
         await state.Gate.WaitAsync();
         try
         {
@@ -412,11 +541,11 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                     {
                         threadId = id,
                         expectedTurnId,
-                        input = new[] { new { type = "text", text, text_elements = Array.Empty<object>() } }
+                        input
                     });
                     if (result.Text("turnId") != expectedTurnId)
                         throw new ApiException(504, "Codex did not confirm the expected turn. Steering delivery is unknown; do not resend automatically.");
-                    if (!string.IsNullOrWhiteSpace(clientMessageId)) state.ClientMessages.Enqueue((clientMessageId, text));
+                    if (!string.IsNullOrWhiteSpace(clientMessageId)) state.ClientMessages.Enqueue((clientMessageId, text, imageUrl is not null));
                     state.HeartbeatDueAt = DateTimeOffset.UtcNow + HeartbeatDelay;
                 }
                 catch (ApiException exception) when (exception.Status is 503 or 504)
@@ -440,8 +569,8 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
             }
             state.Status = "starting";
             state.Error = null;
-            state.ActivePrompt = text; state.SourceDeviceId = sourceDeviceId; state.ScheduledMessageId = scheduledMessageId;
-            if (!string.IsNullOrWhiteSpace(clientMessageId)) state.ClientMessages.Enqueue((clientMessageId, text));
+            state.ActivePrompt = imageUrl is null ? text : null;
+            state.SourceDeviceId = sourceDeviceId; state.ScheduledMessageId = scheduledMessageId;
             state.HasWork = false; state.ActiveTurnStartedAt = DateTimeOffset.UtcNow;
             try
             {
@@ -449,7 +578,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                 {
                     threadId = id,
                     cwd = directories.Resolve(state.Reference.WorkingDirectory),
-                    input = new[] { new { type = "text", text, text_elements = Array.Empty<object>() } }
+                    input
                 }, turn: true, workingDirectory: state.Reference.WorkingDirectory);
                 if (state.Reference.Model is not null) parameters["model"] = state.Reference.Model;
                 if (state.Reference.ReasoningEffort is not null) parameters["effort"] = state.Reference.ReasoningEffort;
@@ -459,6 +588,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                 state.ActiveTurnId = turn.Text("id");
                 state.Status = "running";
                 state.HeartbeatDueAt = DateTimeOffset.UtcNow + HeartbeatDelay;
+                if (!string.IsNullOrWhiteSpace(clientMessageId)) state.ClientMessages.Enqueue((clientMessageId, text, imageUrl is not null));
                 AddTurn(state, turn);
             }
             catch (ApiException exception)
@@ -534,6 +664,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
             var state = new State(reference);
             var result = await codex.Request("thread/read", new { threadId = id, includeTurns = false });
             await Hydrate(state, result.GetProperty("thread"));
+            await ResolveModelSelection(state, result);
             await gate.WaitAsync();
             try
             {
@@ -605,11 +736,6 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
             foreach (var item in items.EnumerateArray())
             {
                 var rendered = Render(item) with { Timestamp = state.Hydrating ? null : item.Text("type") == "userMessage" ? times.Start : times.End ?? times.Start };
-                if (!state.Hydrating && rendered.Type == "userMessage" && state.ClientMessages.TryPeek(out var pending) && string.Equals(pending.Text, rendered.Text, StringComparison.Ordinal))
-                {
-                    state.ClientMessages.Dequeue();
-                    rendered = rendered with { ClientMessageId = pending.Id };
-                }
                 Upsert(state, rendered);
             }
         }
@@ -619,7 +745,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
     {
         if (item.Id.Length == 0 || item.Type == "reasoning")
             return;
-        if (string.Equals(item.Text.Trim(), HeartbeatPrompt, StringComparison.OrdinalIgnoreCase))
+        if (item.Images is null && string.Equals(item.Text.Trim(), HeartbeatPrompt, StringComparison.OrdinalIgnoreCase))
         {
             var queued = state.HiddenPrompts.Count > 0;
             var hidden = item.Type == "userMessage" && IsHiddenPrompt(state, item.Text);
@@ -628,6 +754,15 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
             if (hidden) return;
         }
         var index = state.Items.FindIndex(existing => existing.Id == item.Id);
+        if (index >= 0)
+            item = item with { ClientMessageId = state.Items[index].ClientMessageId };
+        else if (!state.Hydrating && item.Type == "userMessage" && state.ClientMessages.TryPeek(out var pending) &&
+            string.Equals(pending.Text, item.Text, StringComparison.Ordinal) &&
+            pending.HasImage == (item.Images?.Any(IsEmbeddedImage) == true))
+        {
+            state.ClientMessages.Dequeue();
+            item = item with { ClientMessageId = pending.Id };
+        }
         var existingTime = index >= 0 ? state.Items[index].Timestamp : null;
         item = item with { Timestamp = existingTime ?? store.RememberTimestamp(state.Reference.Id, item.Id, item.Timestamp ?? (state.Hydrating ? null : DateTimeOffset.UtcNow)) };
         if (item.Type is "userMessage" or "agentMessage")
@@ -670,6 +805,9 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         if (item.Field("content") is { ValueKind: JsonValueKind.Array } content)
             foreach (var part in content.EnumerateArray())
                 if (IsImageType(part.Text("type"))) AddStructuredImage(images, part, "image-" + item.Text("id") + "-" + images.Count);
+        if (item.Field("result").Field("content") is { ValueKind: JsonValueKind.Array } resultContent)
+            foreach (var part in resultContent.EnumerateArray())
+                if (IsImageType(part.Text("type"))) AddStructuredImage(images, part, "image-" + item.Text("id") + "-" + images.Count);
         foreach (Match match in Regex.Matches(text, @"!\[([^\]]*)\]\(([^)]+)\)"))
         {
             var source = MarkdownImageSource(match.Groups[2].Value);
@@ -694,9 +832,15 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         var source = ImageSource(value, "path");
         if (source.Length == 0) source = ImageSource(value, "url");
         if (source.Length == 0) source = ImageSource(value, "image_url");
-        if (source.Length == 0) source = ImageSource(value, "data");
-        if (source.Length == 0) return;
         var mime = ImageSource(value, "mimeType");
+        if (source.Length == 0)
+        {
+            source = ImageSource(value, "data");
+            if (source.Length > 0 && mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase) &&
+                !source.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                source = $"data:{mime};base64,{source}";
+        }
+        if (source.Length == 0) return;
         var alt = value.Text("alt");
         if (alt.Length == 0) alt = value.Text("caption");
         images.Add(new(id, source, alt, mime.Length == 0 ? null : mime));
@@ -742,14 +886,58 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         var items = state.Items.Skip(first).Select(Bounded).ToArray();
         return new(state.Reference.Id, state.Reference.Title, state.Status, state.ActiveTurnId,
             items, state.Requests.Values.Select(entry => entry.Request).ToArray(), state.Error, Path.GetFileName(state.Reference.WorkingDirectory), state.Reference.WorkingDirectory, Environment.MachineName,
-            settings.PermissionMode, state.SandboxMode, state.ApprovalPolicy, state.ActiveTurnId is null ? null : state.ActiveTurnStartedAt, state.LastWorkDurationMs, state.Reference.Model, state.Reference.Archived, state.Reference.ReasoningEffort, historyTruncated, historyTruncated ? state.Items[first].Id : null, state.Reference.Pinned, state.Reference.LastMessageAt);
+            settings.PermissionMode, state.SandboxMode, state.ApprovalPolicy, state.ActiveTurnId is null ? null : state.ActiveTurnStartedAt, state.LastWorkDurationMs,
+            state.Reference.Model ?? state.EffectiveModel, state.Reference.Archived, state.Reference.ReasoningEffort ?? state.EffectiveEffort,
+            historyTruncated, historyTruncated ? state.Items[first].Id : null, state.Reference.Pinned, state.Reference.LastMessageAt);
     }
 
-    private static DisplayItem Bounded(DisplayItem item) => item with { Text = Limit(item.Text, MaxSnapshotText), Detail = Limit(item.Detail, MaxSnapshotDetail) };
+    private static bool IsEmbeddedImage(DisplayImage image) => image.Source.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase);
+
+    private static DisplayItem Bounded(DisplayItem item) => item with
+    {
+        Text = Limit(item.Text, MaxSnapshotText),
+        Detail = Limit(item.Detail, MaxSnapshotDetail),
+        Images = item.Type == "userMessage" ? item.Images?.Select(image => IsEmbeddedImage(image)
+            ? image with { Source = MessageImage.ReferencePrefix + image.Id, AltText = image.AltText.Length == 0 ? "Pasted image" : image.AltText }
+            : image).ToArray() : item.Images
+    };
 
     private static string Limit(string value, int length) => value.Length <= length ? value : value[..length] + "\n[output truncated]";
 
     private static DateTimeOffset? Timestamp(JsonElement value) => value.TryGetInt64Safe(out var seconds) && seconds > 0 && seconds < 253402300799 ? DateTimeOffset.FromUnixTimeSeconds(seconds) : null;
+
+    private async Task ResolveModelSelection(State state, JsonElement response)
+    {
+        var reference = state.Reference;
+        state.EffectiveModel = reference.Model ?? NonEmpty(response.Text("model")) ?? NonEmpty(response.Field("thread").Text("model")) ?? state.EffectiveModel;
+        state.EffectiveEffort = reference.ReasoningEffort ?? NonEmpty(response.Text("reasoningEffort"));
+        if (state.EffectiveModel is not null && state.EffectiveEffort is not null) return;
+
+        try
+        {
+            var config = (await codex.Request("config/read", new { includeLayers = false, cwd = reference.WorkingDirectory })).Field("config");
+            state.EffectiveModel ??= NonEmpty(config.Text("model"));
+            state.EffectiveEffort ??= NonEmpty(config.Text("model_reasoning_effort"));
+        }
+        catch (ApiException exception)
+        {
+            logger.LogDebug("Could not read Codex model settings for {ConversationId}: {Status}", reference.Id, exception.Status);
+        }
+
+        if (state.EffectiveModel is not null && state.EffectiveEffort is not null) return;
+        try
+        {
+            var models = await diagnostics.Models();
+            state.EffectiveModel ??= models.FirstOrDefault(option => option.IsDefault)?.Model;
+            state.EffectiveEffort ??= NonEmpty(models.FirstOrDefault(option => option.Model == state.EffectiveModel)?.DefaultReasoningEffort);
+        }
+        catch (ApiException exception)
+        {
+            logger.LogDebug("Could not resolve model settings for {ConversationId}: {Status}", reference.Id, exception.Status);
+        }
+    }
+
+    private static string? NonEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
 
     private static void CapturePermissions(State state, JsonElement response)
     {

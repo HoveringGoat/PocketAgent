@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Platform to release
+        required: true
+        type: choice
+        options:
+          - Desktop
+          - Android
+      version:
+        description: Version already recorded in the selected platform files
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pocketagent-release-${{ inputs.target }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  desktop:
+    name: Publish Windows desktop release
+    if: inputs.target == 'Desktop'
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          global-json-file: global.json
+      - name: Check release ref
+        shell: pwsh
+        env:
+          RELEASE_REF: ${{ github.ref_name }}
+        run: |
+          if ($env:RELEASE_REF -notin @('main', 'dev')) {
+            throw "Releases must run from main or dev, not $env:RELEASE_REF."
+          }
+      - name: Build and publish desktop release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: ./scripts/Release.ps1 -Version $env:RELEASE_VERSION -Target Desktop -Publish -Clean
+
+  android:
+    name: Publish Android release
+    if: inputs.target == 'Android'
+    runs-on: windows-2025
+    environment:
+      name: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check release ref and Android SDK
+        shell: pwsh
+        env:
+          RELEASE_REF: ${{ github.ref_name }}
+        run: |
+          if ($env:RELEASE_REF -notin @('main', 'dev')) {
+            throw "Releases must run from main or dev, not $env:RELEASE_REF."
+          }
+          if (!$env:ANDROID_HOME) {
+            throw 'The hosted runner did not provide ANDROID_HOME.'
+          }
+          if (!(Test-Path -LiteralPath (Join-Path $env:ANDROID_HOME 'build-tools/35.0.0'))) {
+            throw "Android build-tools 35.0.0 were not found under $env:ANDROID_HOME."
+          }
+      - name: Build, sign, and publish Android release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          POCKETAGENT_ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          POCKETAGENT_ANDROID_SIGNING_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: ./scripts/Release.ps1 -Version $env:RELEASE_VERSION -Target Android -CiSigning -Publish -Clean

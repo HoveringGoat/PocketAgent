@@ -9,6 +9,8 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -18,6 +20,7 @@ import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
@@ -30,11 +33,10 @@ import android.widget.ArrayAdapter;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.net.Uri;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
+import java.net.ConnectException;
+import java.net.UnknownHostException;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -47,9 +49,11 @@ public final class MainActivity extends Activity {
       CARD = Color.rgb(31, 47, 37),
       TEXT = Color.rgb(235, 241, 234),
       ACCENT = Color.rgb(193, 218, 166);
-  private static final String RELEASE_LIST_ENDPOINT = "https://api.github.com/repos/HoveringGoat/PocketAgent/releases?per_page=30";
+  private static final int PICKER_OUTLINE = Color.rgb(71, 96, 75);
+  private static final int PICKER_ACTIVE = Color.rgb(41, 67, 51);
   private final Handler ui = new Handler(Looper.getMainLooper());
   private final ExecutorService network = Executors.newCachedThreadPool();
+  private final AndroidUpdater updater = new AndroidUpdater(this, network);
   private SessionStore store;
   private SharedPreferences appPreferences;
   private static final String UI_SCALE_KEY = "uiScale";
@@ -59,7 +63,8 @@ public final class MainActivity extends Activity {
   private final java.util.HashMap<String, String> connectionNames = new java.util.HashMap<>();
   private final java.util.concurrent.ConcurrentHashMap<String, Boolean> connectionStates = new java.util.concurrent.ConcurrentHashMap<>();
   private final java.util.concurrent.ConcurrentHashMap<String, String> connectionErrors = new java.util.concurrent.ConcurrentHashMap<>();
-  private final java.util.Set<String> backgroundPolling = java.util.concurrent.ConcurrentHashMap.newKeySet();
+  private final java.util.Set<ApiClient> backgroundPolling = new java.util.HashSet<>();
+  private String addressScanOrigin;
   private String selected = "", tabSignature = "", transcriptSignature = "";
   private String historyBefore = "";
   private JSONObject conversation;
@@ -78,14 +83,16 @@ public final class MainActivity extends Activity {
   private long usageReadAt;
   private String serverName = "PocketAgent";
   private EditText composer;
+  private record DraftKey(String origin, String conversationId) {}
+  private final Map<DraftKey, ComposerImage> draftImages = new HashMap<>();
+  private final java.util.Set<DraftKey> receivingImages = new java.util.HashSet<>();
   private Button send, schedule;
   private ImageButton stop;
-  private ImageButton renameAction, pinAction, modelAction, archiveAction, archivedAction;
+  private ImageButton renameAction, pinAction, modelAction, archiveAction, resetAction, archivedAction;
   private final java.util.ArrayList<JSONObject> orderedSessions = new java.util.ArrayList<>();
   private ScrollView scroll;
   private boolean resumed, polling, connected, submitting, loadingDraft, connectionProblem, historyLoading, settingsPage;
   private boolean transientMessage;
-  private boolean updateCheckStarted;
   private int generation;
   private final Map<String, String> answers = new HashMap<>();
   private final Runnable dismissTransientMessage =
@@ -122,6 +129,7 @@ public final class MainActivity extends Activity {
   @Override
   public void onCreate(Bundle state) {
     super.onCreate(state);
+    if (state != null) addressScanOrigin = state.getString("addressScanOrigin");
     store = new SessionStore(this);
     appPreferences = getSharedPreferences("app", MODE_PRIVATE);
     uiScale = appPreferences.getFloat(UI_SCALE_KEY, 1.0f);
@@ -129,23 +137,28 @@ public final class MainActivity extends Activity {
       JSONObject session = store.load();
       loadSavedConnections();
       if (session != null) {
-        String origin = ApiClient.normalizeOrigin(session.getString("origin"));
+        String origin = session.getString("origin");
         api = connections.get(origin);
         if (api == null) {
-          api =
-              new ApiClient(origin, session.getString("token"), session.optString("pin"));
+          api = ApiClient.fromSaved(session);
           connections.put(origin, api);
         }
         serverName = session.optString("name", api.origin);
         connectionNames.put(api.origin, serverName);
-        selected = store.selected(api.origin);
+        selected = store.selected(api.stateKey);
       }
     } catch (Exception ignored) {
       store.clear();
     }
     if (api == null) showPairing();
     else showChat();
-    if (store.checkUpdatesOnStartup()) checkForUpdates();
+    if (store.checkUpdatesOnStartup()) updater.check(false);
+  }
+
+  @Override
+  protected void onSaveInstanceState(Bundle state) {
+    super.onSaveInstanceState(state);
+    state.putString("addressScanOrigin", addressScanOrigin);
   }
 
   @Override
@@ -179,7 +192,9 @@ public final class MainActivity extends Activity {
   protected void onDestroy() {
     generation++;
     ui.removeCallbacksAndMessages(null);
+    updater.close();
     network.shutdownNow();
+    connections.values().forEach(client -> client.pauseRelay(true));
     super.onDestroy();
   }
 
@@ -190,9 +205,7 @@ public final class MainActivity extends Activity {
       if (summary == null) continue;
       JSONObject saved = store.connection(summary.optString("origin"));
       String origin = saved.getString("origin");
-      connections.put(
-          origin,
-          new ApiClient(origin, saved.getString("token"), saved.optString("pin")));
+      connections.put(origin, ApiClient.fromSaved(saved));
       connectionNames.put(origin, saved.optString("name", origin));
       connectionStates.put(origin, false);
     }
@@ -201,21 +214,24 @@ public final class MainActivity extends Activity {
   private void refreshBackgroundConnections() {
     for (java.util.Map.Entry<String, ApiClient> entry : connections.entrySet()) {
       if (!settingsPage && api != null && api.origin.equals(entry.getKey())) continue;
-      if (!backgroundPolling.add(entry.getKey())) continue;
       ApiClient client = entry.getValue();
-      network.execute(
-          () -> {
-            try {
-              client.request("/conversations", null);
-              connectionStates.put(client.origin, true);
-              connectionErrors.remove(client.origin);
-            } catch (Exception exception) {
-              connectionStates.put(client.origin, false);
-              connectionErrors.put(client.origin, safeError(exception));
-            } finally {
-              backgroundPolling.remove(client.origin);
-            }
-          });
+      if (!backgroundPolling.add(client)) continue;
+      network.execute(() -> {
+        String failure = null;
+        try {
+          client.request("/conversations", null);
+        } catch (Exception exception) {
+          failure = safeError(exception);
+        }
+        String message = failure;
+        ui.post(() -> {
+          backgroundPolling.remove(client);
+          if (connections.get(client.origin) != client) return;
+          connectionStates.put(client.origin, message == null);
+          if (message == null) connectionErrors.remove(client.origin);
+          else connectionErrors.put(client.origin, message);
+        });
+      });
     }
   }
 
@@ -225,129 +241,6 @@ public final class MainActivity extends Activity {
 
   private int scaledDp(int value) {
     return dp(Math.round(value * uiScale));
-  }
-
-  private void checkForUpdates() {
-    if (updateCheckStarted) return;
-    updateCheckStarted = true;
-    network.execute(
-        () -> {
-          HttpURLConnection connection = null;
-          try {
-            connection = (HttpURLConnection) new URL(RELEASE_LIST_ENDPOINT).openConnection();
-            connection.setConnectTimeout(5000);
-            connection.setReadTimeout(8000);
-            connection.setRequestProperty("Accept", "application/vnd.github+json");
-            connection.setRequestProperty("User-Agent", "PocketAgent/" + BuildConfig.VERSION_NAME);
-            if (connection.getResponseCode() < 200 || connection.getResponseCode() >= 300) return;
-            StringBuilder body = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8))) {
-              String line;
-              while ((line = reader.readLine()) != null && body.length() < 512_000) body.append(line);
-            }
-            JSONObject release = selectChannelRelease(new JSONArray(body.toString()), "android-v");
-            if (release == null) return;
-            String version = release.optString("tag_name").substring("android-v".length());
-            if (!isNewerVersion(version, BuildConfig.VERSION_NAME)) return;
-            boolean hasAndroidAsset = false;
-            JSONArray assets = release.optJSONArray("assets");
-            if (assets != null) {
-              String expectedAsset = "PocketAgent-" + version + "-android.apk";
-              for (int i = 0; i < assets.length(); i++) {
-                JSONObject asset = assets.optJSONObject(i);
-                if (asset != null && expectedAsset.equals(asset.optString("name"))) {
-                  hasAndroidAsset = true;
-                  break;
-                }
-              }
-            }
-            if (!hasAndroidAsset) return;
-            String releasePage = release.optString("html_url", "https://github.com/HoveringGoat/PocketAgent/releases");
-            String notes = channelNotes(release.optString("body", ""));
-            if (notes.length() > 1200) notes = notes.substring(0, 1200) + "…";
-            String message = "PocketAgent " + version + " is available.\n\n" + (notes.isEmpty() ? "Open the GitHub release page to download the APK." : notes);
-            String finalReleasePage = releasePage;
-            ui.post(() -> showUpdatePrompt(version, message, finalReleasePage));
-          } catch (Exception ignored) {
-            // Update checks are best effort and must never affect pairing or chat.
-          } finally {
-            if (connection != null) connection.disconnect();
-            updateCheckStarted = false;
-          }
-        });
-  }
-
-  private static JSONObject selectChannelRelease(JSONArray releases, String prefix) {
-    JSONObject selected = null;
-    int[] selectedVersion = new int[] {0, 0, 0};
-    for (int i = 0; i < releases.length(); i++) {
-      JSONObject candidate = releases.optJSONObject(i);
-      if (candidate == null) continue;
-      String tag = candidate.optString("tag_name");
-      if (!tag.regionMatches(true, 0, prefix, 0, prefix.length())) continue;
-      int[] version = parseVersion(tag.substring(prefix.length()));
-      if (version == null || (selected == null && version != null) || compareVersion(version, selectedVersion) > 0) {
-        if (version != null) {
-          selected = candidate;
-          selectedVersion = version;
-        }
-      }
-    }
-    return selected;
-  }
-
-  private static String channelNotes(String notes) {
-    String marker = "## Android";
-    int start = notes.indexOf(marker);
-    if (start < 0) return notes.trim();
-    int end = notes.indexOf("\n## ", start + marker.length());
-    return notes.substring(start + marker.length(), end < 0 ? notes.length() : end).trim();
-  }
-
-  private static int[] parseVersion(String value) {
-    try {
-      String[] pieces = value.replaceFirst("^[vV]", "").split("\\.");
-      int[] version = new int[] {0, 0, 0};
-      for (int i = 0; i < Math.min(3, pieces.length); i++) version[i] = Integer.parseInt(pieces[i].replaceAll("[^0-9].*", ""));
-      return version;
-    } catch (Exception ignored) {
-      return null;
-    }
-  }
-
-  private static int compareVersion(int[] left, int[] right) {
-    for (int i = 0; i < 3; i++) if (left[i] != right[i]) return Integer.compare(left[i], right[i]);
-    return 0;
-  }
-
-  private void showUpdatePrompt(String version, String message, String releasePage) {
-    if (isFinishing() || isDestroyed()) return;
-    new AlertDialog.Builder(this)
-        .setTitle("Update available: " + version)
-        .setMessage(message)
-        .setNegativeButton("Later", null)
-        .setPositiveButton("Open release", (dialog, which) -> {
-          try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(releasePage)));
-          } catch (Exception ignored) {
-            notice("Could not open the release page.");
-          }
-        })
-        .show();
-  }
-
-  private static boolean isNewerVersion(String candidate, String current) {
-    try {
-      String[] next = candidate.split("\\.");
-      String[] installed = current.split("\\.");
-      for (int i = 0; i < Math.max(next.length, installed.length); i++) {
-        int a = i < next.length ? Integer.parseInt(next[i].replaceAll("[^0-9].*", "")) : 0;
-        int b = i < installed.length ? Integer.parseInt(installed[i].replaceAll("[^0-9].*", "")) : 0;
-        if (a != b) return a > b;
-      }
-    } catch (Exception ignored) {
-    }
-    return false;
   }
 
   private LinearLayout column() {
@@ -521,15 +414,15 @@ public final class MainActivity extends Activity {
           String device = name.getText().toString().trim();
           String label =
               serverLabel.getText().toString().trim().isEmpty()
-                  ? ticket.origin
+                  ? ticket.relay == null ? ticket.origin : "Relay desktop"
                   : serverLabel.getText().toString().trim();
           int epoch = generation;
           pair.setEnabled(false);
           notice("Verifying desktop identity and pairing…");
           network.execute(
               () -> {
+                ApiClient candidate = ticket.client("");
                 try {
-                  ApiClient candidate = new ApiClient(ticket.origin, "", ticket.pin);
                   JSONObject result =
                       (JSONObject)
                           candidate.request(
@@ -538,18 +431,23 @@ public final class MainActivity extends Activity {
                                   .put("deviceName", device)
                                   .put("code", ticket.ticket));
                   String token = result.getString("token");
-                  store.save(ticket.origin, token, label, ticket.pin);
+                  store.save(ticket.origin, token, label, ticket.pin, ticket.relay);
+                  ApiClient saved = ApiClient.fromSaved(store.connection(ticket.origin));
                   ui.post(
                       () -> {
-                        if (epoch != generation) return;
+                        if (epoch != generation) {
+                          saved.close();
+                          return;
+                        }
                         pairingInput.setText("");
-                         api = new ApiClient(ticket.origin, token, ticket.pin);
-                         connections.put(ticket.origin, api);
+                         api = saved;
+                         ApiClient old = connections.put(ticket.origin, api);
+                         if (old != null) old.close();
                          connectionNames.put(ticket.origin, label);
                          connectionStates.put(ticket.origin, false);
                          connected = false;
                         serverName = label;
-                        selected = store.selected(api.origin);
+                        selected = store.selected(api.stateKey);
                         conversation = null;
                         showChat();
                         ui.removeCallbacks(poll);
@@ -563,7 +461,7 @@ public final class MainActivity extends Activity {
                           problem(safeError(exception));
                         }
                       });
-                }
+                } finally { candidate.close(); }
               });
         });
   }
@@ -571,6 +469,14 @@ public final class MainActivity extends Activity {
   @Override
   protected void onActivityResult(int request, int result, android.content.Intent data) {
     super.onActivityResult(request, result, data);
+    if (updater.activityResult(request, result)) return;
+    if (request == 44) {
+      String origin = addressScanOrigin;
+      addressScanOrigin = null;
+      if (origin != null && result == RESULT_OK && data != null)
+        showUpdateAddress(origin, data.getStringExtra("pairing"));
+      return;
+    }
     if (request == 41 && result == RESULT_OK && data != null && pairingInput != null) {
       String payload = data.getStringExtra("pairing");
       try {
@@ -632,6 +538,10 @@ public final class MainActivity extends Activity {
                 archive(selected);
               }
 
+              public void resetConversation() {
+                resetSelectedConversation();
+              }
+
               public void showArchived() {
                 MainActivity.this.showArchived();
               }
@@ -668,6 +578,7 @@ public final class MainActivity extends Activity {
     pinAction = screen.pinAction;
     modelAction = screen.modelAction;
     archiveAction = screen.archiveAction;
+    resetAction = screen.resetAction;
     archivedAction = screen.archivedAction;
     scroll = screen.transcriptScroll;
     setContentView(root);
@@ -677,10 +588,11 @@ public final class MainActivity extends Activity {
     watch(
         composer,
         text -> {
-          if (!loadingDraft && !selected.isEmpty()) store.draft(api.origin, selected, text);
+          if (!loadingDraft && !selected.isEmpty()) store.draft(api.stateKey, selected, text);
           updateSend();
         });
     loadDraft();
+    ((ComposerEditText) composer).receiveImages(this::receiveComposerImage);
     updateScheduleButton();
     updateSend();
     if (resumed) {
@@ -693,14 +605,71 @@ public final class MainActivity extends Activity {
 
   private void loadDraft() {
     loadingDraft = true;
-    composer.setText(selected.isEmpty() ? "" : store.draft(api.origin, selected));
+    composer.setText(selected.isEmpty() ? "" : store.draft(api.stateKey, selected));
     composer.setSelection(composer.length());
     loadingDraft = false;
+    renderComposerImage();
+  }
+
+  private DraftKey draftKey() {
+    return api == null || selected.isEmpty() ? null : new DraftKey(api.stateKey, selected);
+  }
+
+  private void renderComposerImage() {
+    if (screen == null) return;
+    DraftKey key = draftKey();
+    ComposerImage image = draftImages.get(key);
+    screen.showAttachment(image == null ? null : image.preview(), view -> {
+      draftImages.remove(key);
+      renderComposerImage();
+      updateSend();
+      composer.requestFocus();
+    });
+  }
+
+  private void receiveComposerImage(Uri uri, Runnable release) {
+    DraftKey key = draftKey();
+    if (key == null || conversation == null || conversation.optBoolean("archived")) {
+      release.run();
+      return;
+    }
+    if (!conversation.optBoolean("supportsImageAttachments")) {
+      release.run();
+      notice("Update PocketAgent on the desktop to send images.");
+      return;
+    }
+    if (draftImages.containsKey(key) || !receivingImages.add(key)) {
+      release.run();
+      notice("Remove the current image before pasting another.");
+      return;
+    }
+    updateSend();
+    network.execute(() -> {
+      ComposerImage image = null;
+      try {
+        image = ComposerImage.read(getContentResolver(), uri);
+      } catch (java.io.IOException | RuntimeException exception) {
+        // The source app can revoke clipboard access, or the image may be invalid.
+      } finally {
+        release.run();
+      }
+      ComposerImage attachment = image;
+      ui.post(() -> {
+        receivingImages.remove(key);
+        if (isDestroyed()) return;
+        if (attachment != null) draftImages.put(key, attachment);
+        if (!settingsPage && key.equals(draftKey())) {
+          if (attachment == null) problem("The clipboard image could not be attached.");
+          renderComposerImage();
+          updateSend();
+        }
+      });
+    });
   }
 
   private void select(String id) {
     selected = id;
-    store.select(api.origin, id);
+    store.select(api.stateKey, id);
     conversation = null;
     scheduledState = new JSONArray();
     historyBefore = "";
@@ -776,7 +745,7 @@ public final class MainActivity extends Activity {
                    }
                    if (!id.isEmpty() && !selectedVisible) {
                      selected = "";
-                     store.select(client.origin, "");
+                     store.select(client.stateKey, "");
                      conversation = null;
                      scheduledState = new JSONArray();
                      setConversationActionsVisible(false);
@@ -828,6 +797,8 @@ public final class MainActivity extends Activity {
                       store.remove(client.origin);
                     } catch (Exception ignored) {
                     }
+                    connections.remove(client.origin);
+                    client.close();
                     api = null;
                     showPairing();
                     problem(safeError(ex));
@@ -946,10 +917,7 @@ public final class MainActivity extends Activity {
     } else if (!state.isNull("lastWorkDurationMs"))
       status += " - worked " + elapsed(state.optLong("lastWorkDurationMs"));
     String workingDirectory = state.optString("workingDirectory", "");
-    String model = state.isNull("model") ? "Codex" : state.optString("model");
-    String reasoning =
-        state.isNull("reasoningEffort") ? "default" : state.optString("reasoningEffort");
-    context.setText(getString(R.string.session_context_v2, status, model, reasoning));
+    renderModelStatus(state, status);
     sessionLocation.setMaxLines(1);
     sessionLocation.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
     sessionLocation.setText(workingDirectory);
@@ -991,8 +959,8 @@ public final class MainActivity extends Activity {
             }
           } catch (Exception ignored) {
           }
-          text = label(item.optString("text"), 16);
-          text.setTextIsSelectable(true);
+          text = label("", 16);
+          MarkdownText.apply(text, item.optString("text"));
         } else {
           String summary = type + " - " + item.optString("status");
           boolean expanded = expandedItems.contains(item.optString("id"));
@@ -1020,9 +988,11 @@ public final class MainActivity extends Activity {
           text.setMaxWidth(getResources().getDisplayMetrics().widthPixels - dp(48));
         }
         margin.setMargins(0, dp(6), 0, dp(6));
-        transcript.addView(text, margin);
-        renderedRows.put(item.optString("id"), text);
         JSONArray images = item.optJSONArray("images");
+        if (!user || images == null || images.length() == 0 || !item.optString("text").trim().isEmpty()) {
+          transcript.addView(text, margin);
+          renderedRows.put(item.optString("id"), text);
+        }
         if (images != null) {
           for (int imageIndex = 0; imageIndex < images.length(); imageIndex++) {
             JSONObject image = images.optJSONObject(imageIndex);
@@ -1078,7 +1048,7 @@ public final class MainActivity extends Activity {
       JSONObject item = items.optJSONObject(i);
       String type = item.optString("type");
       TextView row = renderedRows.get(item.optString("id"));
-      if ("userMessage".equals(type) || "agentMessage".equals(type)) row.setText(item.optString("text"));
+      if ("userMessage".equals(type) || "agentMessage".equals(type)) MarkdownText.apply(row, item.optString("text"));
       else {
         String summary = type + " - " + item.optString("status");
         row.setText(expandedItems.contains(item.optString("id")) ? summary + "\n" + item.optString("detail") : summary);
@@ -1097,12 +1067,23 @@ public final class MainActivity extends Activity {
       } catch (Exception ignored) {
       }
     } else if (!conversation.isNull("lastWorkDurationMs")) status += " - worked " + elapsed(conversation.optLong("lastWorkDurationMs"));
-    String model = conversation.isNull("model") ? "Codex" : conversation.optString("model");
-    String reasoning =
-        conversation.isNull("reasoningEffort")
-            ? "default"
-            : conversation.optString("reasoningEffort");
-    context.setText(getString(R.string.session_context_v2, status, model, reasoning));
+    renderModelStatus(conversation, status);
+  }
+
+  private void renderModelStatus(JSONObject state, String status) {
+    context.setText(getString(R.string.session_context_v2, status,
+        reasoningValue(state, "model", "Unavailable"),
+        reasoningLabel(reasoningValue(state, "reasoningEffort", ""))));
+  }
+
+  private static String reasoningValue(JSONObject data, String field, String fallback) {
+    return data.isNull(field) ? fallback : data.optString(field, fallback);
+  }
+
+  private static String reasoningLabel(String value) {
+    if ("xhigh".equals(value)) return "Extra high";
+    return value.isEmpty() ? "Unavailable"
+        : value.substring(0, 1).toUpperCase(java.util.Locale.ROOT) + value.substring(1);
   }
 
   private JSONObject mergeOlderHistory(JSONObject state) {
@@ -1235,6 +1216,7 @@ public final class MainActivity extends Activity {
     if (pinAction != null) pinAction.setVisibility(visibility);
     if (modelAction != null) modelAction.setVisibility(visibility);
     if (archiveAction != null) archiveAction.setVisibility(visibility);
+    if (resetAction != null) resetAction.setVisibility(visibility);
   }
 
   private void renameSelectedConversation() {
@@ -1245,12 +1227,17 @@ public final class MainActivity extends Activity {
   private void updateSend() {
     if (send == null) return;
     String status = conversation == null ? "" : conversation.optString("status");
+    DraftKey key = draftKey();
+    boolean hasImage = draftImages.containsKey(key);
+    boolean readingImage = receivingImages.contains(key);
     send.setEnabled(
         connected
             && conversation != null
             && !conversation.optBoolean("archived")
             && !submitting
-            && !composer.getText().toString().trim().isEmpty()
+            && !readingImage
+            && (!hasImage || conversation.optBoolean("supportsImageAttachments"))
+            && (hasImage || !composer.getText().toString().trim().isEmpty())
             && !"starting".equals(status)
             && !"uncertain".equals(status)
             && !"disconnected".equals(status));
@@ -1259,6 +1246,8 @@ public final class MainActivity extends Activity {
           connected
               && conversation != null
               && !submitting
+              && !hasImage
+              && !readingImage
               && !conversation.optBoolean("archived"));
     stop.setEnabled(connected && !submitting);
   }
@@ -1283,7 +1272,7 @@ public final class MainActivity extends Activity {
     int epoch = generation;
     String id = selected;
     ApiClient client = api;
-    if (delivery && !store.uncertain(client.origin, id, true)) {
+    if (delivery && !store.uncertain(client.stateKey, id, true)) {
       submitting = false;
       problem("Could not save delivery state. Your message was not sent.");
       updateSend();
@@ -1297,8 +1286,15 @@ public final class MainActivity extends Activity {
                 () -> {
                   if (epoch != generation || api != client) return;
                   submitting = false;
-                  if (delivery) store.uncertain(client.origin, id, false);
-                  done.accept(result);
+                  if (delivery) store.uncertain(client.stateKey, id, false);
+                  try {
+                    done.accept(result);
+                  } catch (RuntimeException exception) {
+                    // A remote client must never be able to crash the app with a
+                    // malformed or incomplete response. Keep the connection alive
+                    // and surface a recoverable error instead.
+                    problem("The desktop returned an invalid response. Refresh and try again.");
+                  }
                   updateSend();
                                refresh();
                 });
@@ -1307,10 +1303,10 @@ public final class MainActivity extends Activity {
                 && ex instanceof ApiClient.ApiError
                 && ((ApiClient.ApiError) ex).status < 500;
             if (rejected)
-              store.uncertain(client.origin, id, false);
+              store.uncertain(client.stateKey, id, false);
             if (delivery
                 && (!(ex instanceof ApiClient.ApiError) || ((ApiClient.ApiError) ex).status >= 500))
-              store.uncertain(client.origin, id, true);
+              store.uncertain(client.stateKey, id, true);
             ui.post(
                 () -> {
                   if (epoch == generation) {
@@ -1318,7 +1314,7 @@ public final class MainActivity extends Activity {
                     if (rejected && definiteFailure != null) definiteFailure.run();
                     problem(
                         safeError(ex)
-                            + (store.uncertain(client.origin, id)
+                            + (store.uncertain(client.stateKey, id)
                                 ? " Delivery is unknown. Review the conversation before sending"
                                     + " again."
                                 : ""));
@@ -1333,6 +1329,9 @@ public final class MainActivity extends Activity {
     if (conversation == null || api == null || !send.isEnabled()) return;
     if (reviewDelivery()) return;
     String id = selected, text = composer.getText().toString();
+    DraftKey key = draftKey();
+    ComposerImage image = draftImages.get(key);
+    String imageBase64 = image == null ? null : android.util.Base64.encodeToString(image.png(), android.util.Base64.NO_WRAP);
     ApiClient client = api;
     JSONObject state = conversation;
     final String optimisticId = "local-" + java.util.UUID.randomUUID();
@@ -1346,6 +1345,8 @@ public final class MainActivity extends Activity {
               .put("status", "pending")
               .put("clientMessageId", clientMessageId)
               .put("timestamp", java.time.Instant.now().toString());
+      if (imageBase64 != null) optimistic.put("images", new JSONArray().put(new JSONObject()
+          .put("source", "data:image/png;base64," + imageBase64).put("altText", "Pasted image")));
       optimisticItems.computeIfAbsent(id, ignored -> new java.util.ArrayList<>()).add(optimistic);
       renderConversation(state);
     } catch (Exception ignored) {
@@ -1353,6 +1354,7 @@ public final class MainActivity extends Activity {
     action(
         () -> {
           JSONObject body = new JSONObject().put("text", text).put("clientMessageId", clientMessageId);
+          if (imageBase64 != null) body.put("imagePng", imageBase64);
           if (!state.isNull("activeTurnId"))
             body.put("expectedTurnId", state.getString("activeTurnId"));
           return client.request("/conversations/" + ApiClient.segment(id) + "/messages", body);
@@ -1365,11 +1367,13 @@ public final class MainActivity extends Activity {
             accepted = "accepted".equals(deliveryStatus) || "queued".equals(deliveryStatus);
             if (response.optBoolean("queued")) notice(response.optString("message", "Queued until usage resets."));
           }
-          store.uncertain(client.origin, id, !accepted);
+          store.uncertain(client.stateKey, id, !accepted);
           if (!accepted) notice("This message's delivery is uncertain. Review the conversation before retrying.");
           if (accepted) {
-            if (store.draft(client.origin, id).equals(text)) store.draft(client.origin, id, "");
+            if (store.draft(client.stateKey, id).equals(text)) store.draft(client.stateKey, id, "");
             if (selected.equals(id) && composer.getText().toString().equals(text)) composer.setText("");
+            if (image != null) draftImages.remove(key, image);
+            renderComposerImage();
           }
         },
         true,
@@ -1399,8 +1403,8 @@ public final class MainActivity extends Activity {
   }
 
   private boolean reviewDelivery() {
-    if (!store.uncertain(api.origin, selected)) return false;
-    String origin = api.origin, id = selected;
+    if (!store.uncertain(api.stateKey, selected)) return false;
+    String origin = api.stateKey, id = selected;
     new AlertDialog.Builder(this)
         .setTitle("Review delivery first")
         .setMessage(
@@ -1423,11 +1427,21 @@ public final class MainActivity extends Activity {
             new JSONObject()
                 .put("folders", client.request("/directories", null))
                 .put("models", client.request("/models", null)),
-        result -> newConversationDialog((JSONObject) result),
+        result -> newConversationDialog(result instanceof JSONObject ? (JSONObject) result : null),
         false);
   }
 
   private void newConversationDialog(JSONObject options) {
+    if (options == null) {
+      problem("The desktop returned no folder or model data. Refresh and try again.");
+      return;
+    }
+    JSONObject folders = options.optJSONObject("folders");
+    JSONArray models = options.optJSONArray("models");
+    if (folders == null || models == null) {
+      problem("The desktop returned an invalid folder/model response. Refresh and try again.");
+      return;
+    }
     ApiClient client = api;
     LinearLayout panel = column();
     panel.setPadding(dp(16), 0, dp(16), 0);
@@ -1436,14 +1450,13 @@ public final class MainActivity extends Activity {
     folder.setContentDescription("Conversation working folder");
     folder.setText(
         conversation == null
-            ? options.optJSONObject("folders").optString("path")
+            ? folders.optString("path")
             : conversation.optString("workingDirectory"));
     panel.addView(folder, match());
     panel.addView(
         button("Browse folders", v -> browseFolders(folder.getText().toString(), folder::setText)),
         match());
     String[] chosen = {""};
-    JSONArray models = options.optJSONArray("models");
     Button model = button("Use Codex settings", null);
     model.setContentDescription("New conversation model");
     model.setOnClickListener(
@@ -1479,9 +1492,17 @@ public final class MainActivity extends Activity {
     action(
         () -> client.request("/directories?path=" + ApiClient.segment(path), null),
         result -> {
+          if (!(result instanceof JSONObject)) {
+            problem("The desktop returned an invalid folder response. Refresh and try again.");
+            return;
+          }
           JSONObject listing = (JSONObject) result;
           JSONArray roots = listing.optJSONArray("roots"),
               directories = listing.optJSONArray("directories");
+          if (roots == null || directories == null || listing.optString("path").isEmpty()) {
+            problem("The desktop returned an incomplete folder response. Refresh and try again.");
+            return;
+          }
           java.util.ArrayList<String> labels = new java.util.ArrayList<>(),
               paths = new java.util.ArrayList<>();
           if (!listing.isNull("parent")) {
@@ -1516,16 +1537,26 @@ public final class MainActivity extends Activity {
   }
 
   private void modelChoices(JSONArray models, ModelSelection selectedModel) {
+    if (models == null) {
+      problem("The desktop returned no model choices. Refresh and try again.");
+      return;
+    }
     String[] names = new String[models.length()];
-    for (int i = 0; i < models.length(); i++)
-      names[i] = models.optJSONObject(i).optString("displayName");
+    for (int i = 0; i < models.length(); i++) {
+      JSONObject candidate = models.optJSONObject(i);
+      if (candidate == null || candidate.optString("model").trim().isEmpty()) {
+        problem("The desktop returned an invalid model response. Refresh and try again.");
+        return;
+      }
+      names[i] = candidate.optString("displayName", candidate.optString("model"));
+    }
     new AlertDialog.Builder(this)
         .setTitle("Choose model")
         .setItems(
             names,
             (dialog, which) -> {
               JSONObject choice = models.optJSONObject(which);
-              selectedModel.accept(choice.optString("model"), names[which]);
+              if (choice != null) selectedModel.accept(choice.optString("model"), names[which]);
             })
         .setNegativeButton("Cancel", null)
         .show();
@@ -1541,79 +1572,208 @@ public final class MainActivity extends Activity {
     }
     action(
         () -> client.request("/models", null),
-        result ->
-            modelChoices(
-                (JSONArray) result,
-                (slug, name) ->
-                    action(
-                        () ->
-                            client.request(
-                                "/conversations/" + ApiClient.segment(id) + "/model",
-                                new JSONObject().put("model", slug)),
-                        state -> {
-                          if (selected.equals(id)) renderConversation((JSONObject) state);
-                          notice(
-                              "Model selected for future messages, including scheduled messages.");
-                          if (api == client && selected.equals(id)) showReasoning();
-                        },
-                        false)),
+        result -> {
+          if (api != client || !selected.equals(id) || conversation == null) return;
+          if (!(result instanceof JSONArray) || ((JSONArray) result).length() == 0) {
+            problem("The desktop returned no selectable models.");
+            return;
+          }
+          showModelEditor(client, id, (JSONArray) result, conversation);
+        },
         false);
   }
 
-  private void showReasoning() {
-    if (api == null || conversation == null || conversation.isNull("model")) {
-      problem("Choose a model before selecting reasoning effort.");
-      return;
+  private void showModelEditor(ApiClient client, String id, JSONArray catalog, JSONObject current) {
+    String currentModel = reasoningValue(current, "model", "");
+    String currentEffort = reasoningValue(current, "reasoningEffort", "");
+    java.util.ArrayList<JSONObject> models = new java.util.ArrayList<>();
+    java.util.ArrayList<String> names = new java.util.ArrayList<>();
+    int initial = -1;
+    for (int i = 0; i < catalog.length(); i++) {
+      JSONObject model = catalog.optJSONObject(i);
+      if (model == null || model.optString("model", "").trim().isEmpty()) {
+        problem("The desktop returned an invalid model response.");
+        return;
+      }
+      String slug = model.optString("model");
+      if (slug.equals(currentModel)) initial = i;
+      models.add(model);
+      names.add(model.optString("displayName", slug));
     }
-    ApiClient client = api;
-    String id = selected;
-    String model = conversation.optString("model");
-    String currentEffort = conversation.optString("reasoningEffort");
-    action(
-        () -> client.request("/models", null),
-        result -> {
-          if (api != client || !selected.equals(id) || conversation == null
-              || !model.equals(conversation.optString("model"))) return;
-          JSONArray models = (JSONArray) result;
-          JSONObject selectedModel = null;
-          for (int i = 0; i < models.length(); i++) {
-            JSONObject candidate = models.optJSONObject(i);
-            if (candidate != null && model.equals(candidate.optString("model"))) {
-              selectedModel = candidate;
-              break;
-            }
-          }
-          JSONObject chosenModel = selectedModel;
-          JSONArray supported = chosenModel == null ? null : chosenModel.optJSONArray("supportedReasoningEfforts");
-          if (supported == null || supported.length() == 0) {
-            problem("This Codex version did not advertise reasoning levels for the selected model.");
-            return;
-          }
-          String[] labels = new String[supported.length() + 1];
-          labels[0] = "Use default";
-          int checked = 0;
-          for (int i = 0; i < supported.length(); i++) {
-            Object value = supported.opt(i);
-            if (!(value instanceof String) || ((String) value).trim().isEmpty()) {
-              problem("The server returned an invalid reasoning level. Refresh and try again.");
-              return;
-            }
-            labels[i + 1] = (String) value;
-            if (labels[i + 1].equalsIgnoreCase(currentEffort)) checked = i + 1;
-          }
-          new AlertDialog.Builder(this)
-              .setTitle("Reasoning effort")
-              .setSingleChoiceItems(labels, checked, (dialog, which) -> {
-                String effort = which == 0 ? null : labels[which];
-                action(
-                    () -> client.request("/conversations/" + ApiClient.segment(id) + "/reasoning", new JSONObject().put("effort", effort == null ? JSONObject.NULL : effort)),
-                    state -> { if (selected.equals(id)) renderConversation((JSONObject) state); notice("Reasoning effort selected for future messages."); dialog.dismiss(); },
-                    false);
-              })
-              .setNegativeButton("Cancel", null)
-              .show();
-        },
-        false);
+    if (initial < 0) {
+      initial = names.size();
+      names.add(currentModel.isEmpty() ? "Unavailable" : currentModel);
+      models.add(null);
+    }
+
+    LinearLayout panel = column();
+    panel.setPadding(dp(20), dp(4), dp(20), dp(8));
+    Spinner modelPicker = modelPicker("Model");
+    modelPicker.setAdapter(new ModelPickerAdapter(modelPicker, names));
+    modelPicker.setSelection(initial);
+    Spinner effortPicker = modelPicker("Reasoning");
+    TextView modelLabel = label("Model", 14);
+    modelLabel.setPadding(0, 0, 0, dp(6));
+    panel.addView(modelLabel);
+    panel.addView(modelPicker, match());
+    TextView effortLabel = label("Reasoning", 14);
+    effortLabel.setPadding(0, dp(14), 0, dp(6));
+    panel.addView(effortLabel);
+    panel.addView(effortPicker, match());
+
+    android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+    scroll.addView(panel);
+    AlertDialog dialog = new AlertDialog.Builder(this)
+        .setTitle("Model and reasoning")
+        .setView(scroll)
+        .setPositiveButton("OK", null)
+        .create();
+    dialog.setCanceledOnTouchOutside(false);
+    dialog.show();
+    if (dialog.getWindow() != null) {
+      dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.InsetDrawable(
+          pickerSurface(BG, PICKER_OUTLINE), dp(12), dp(8), dp(12), dp(8)));
+    }
+    java.util.ArrayList<String> efforts = new java.util.ArrayList<>();
+    Runnable refreshEfforts = () -> {
+      JSONObject model = models.get(modelPicker.getSelectedItemPosition());
+      efforts.clear();
+      String preferred = model == null || currentModel.equals(model.optString("model"))
+          ? currentEffort : "";
+      String fallback = model == null ? "" : reasoningValue(model, "defaultReasoningEffort", "");
+      if (preferred.isEmpty() && fallback.isEmpty()) efforts.add("");
+      if (!preferred.isEmpty()) efforts.add(preferred);
+      if (model != null) {
+        if (!fallback.isEmpty() && !efforts.contains(fallback)) efforts.add(fallback);
+        JSONArray supported = model.optJSONArray("supportedReasoningEfforts");
+        for (int i = 0; supported != null && i < supported.length(); i++) {
+          Object value = supported.opt(i);
+          if (value instanceof String && !((String) value).isEmpty() && !efforts.contains(value))
+            efforts.add((String) value);
+        }
+      }
+      java.util.ArrayList<String> labels = new java.util.ArrayList<>();
+      for (String effort : efforts) labels.add(reasoningLabel(effort));
+      effortPicker.setAdapter(new ModelPickerAdapter(effortPicker, labels));
+      effortPicker.setEnabled(model != null && (efforts.size() > 1 || !efforts.get(0).isEmpty()));
+      dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(model != null);
+    };
+    modelPicker.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+      public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long itemId) {
+        refreshEfforts.run();
+      }
+
+      public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+    });
+    refreshEfforts.run();
+    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+      JSONObject model = models.get(modelPicker.getSelectedItemPosition());
+      if (model == null || api != client || !selected.equals(id)) return;
+      String slug = model.optString("model");
+      int effortPosition = effortPicker.getSelectedItemPosition();
+      if (effortPosition < 0) return;
+      String effort = efforts.get(effortPosition);
+      dialog.dismiss();
+      if (slug.equals(currentModel) && effort.equals(currentEffort)) return;
+      action(
+          () -> client.request("/conversations/" + ApiClient.segment(id) + "/model-selection",
+              new JSONObject().put("model", slug).put("effort", effort.isEmpty() ? JSONObject.NULL : effort)),
+          state -> {
+            if (api != client || !selected.equals(id)) return;
+            if (state instanceof JSONObject) renderConversation((JSONObject) state);
+            else refresh();
+          },
+          false);
+    });
+  }
+
+  private Spinner modelPicker(String name) {
+    Spinner picker = new Spinner(this, Spinner.MODE_DROPDOWN);
+    picker.setContentDescription(name);
+    StateListDrawable surface = new StateListDrawable();
+    surface.addState(new int[] { -android.R.attr.state_enabled }, pickerSurface(BG, PICKER_OUTLINE));
+    surface.addState(new int[] { android.R.attr.state_pressed }, pickerSurface(PICKER_ACTIVE, ACCENT));
+    surface.addState(new int[] { android.R.attr.state_focused }, pickerSurface(CARD, ACCENT));
+    surface.addState(new int[0], pickerSurface(CARD, PICKER_OUTLINE));
+    android.graphics.drawable.Drawable chevron = getDrawable(R.drawable.ic_chevron_down).mutate();
+    chevron.setTint(ACCENT);
+    LayerDrawable background = new LayerDrawable(new android.graphics.drawable.Drawable[] { surface, chevron });
+    background.setLayerSize(1, dp(16), dp(16));
+    background.setLayerGravity(1, Gravity.END | Gravity.CENTER_VERTICAL);
+    background.setLayerInsetRelative(1, 0, 0, dp(12), 0);
+    picker.setBackground(background);
+    picker.setPaddingRelative(dp(12), dp(3), dp(40), dp(3));
+    picker.setPopupBackgroundDrawable(pickerSurface(CARD, PICKER_OUTLINE));
+    picker.setDropDownHorizontalOffset(-dp(12));
+    picker.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+      int width = right - left;
+      if (width > 0 && width != oldRight - oldLeft) {
+        picker.setDropDownWidth(width);
+        if (picker.getAdapter() instanceof ModelPickerAdapter)
+          picker.post(((ModelPickerAdapter) picker.getAdapter())::notifyDataSetChanged);
+      }
+    });
+    return picker;
+  }
+
+  private GradientDrawable pickerSurface(int fill, int stroke) {
+    GradientDrawable drawable = new GradientDrawable();
+    drawable.setColor(fill);
+    drawable.setCornerRadius(dp(8));
+    if (stroke != Color.TRANSPARENT) drawable.setStroke(dp(1), stroke);
+    return drawable;
+  }
+
+  private final class ModelPickerAdapter extends ArrayAdapter<String> {
+    private final Spinner picker;
+
+    ModelPickerAdapter(Spinner picker, java.util.List<String> labels) {
+      super(MainActivity.this, android.R.layout.simple_spinner_dropdown_item, labels);
+      this.picker = picker;
+    }
+
+    @Override
+    public View getView(int position, View recycled, ViewGroup parent) {
+      return pickerRow((TextView) super.getView(position, recycled, parent), false, position);
+    }
+
+    @Override
+    public View getDropDownView(int position, View recycled, ViewGroup parent) {
+      LinearLayout row = recycled instanceof LinearLayout ? (LinearLayout) recycled : column();
+      if (row.getChildCount() == 0) row.addView(new TextView(MainActivity.this), match());
+      TextView text = (TextView) row.getChildAt(0);
+      text.setText(getItem(position));
+      pickerRow(text, true, position);
+      int width = picker.getWidth();
+      if (width > 0) text.setWidth(width - dp(2));
+      return row;
+    }
+
+    private TextView pickerRow(TextView text, boolean inMenu, int position) {
+      boolean selected = inMenu && position == picker.getSelectedItemPosition();
+      text.setSingleLine(false);
+      text.setHorizontallyScrolling(false);
+      text.setEllipsize(null);
+      text.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+      text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15 * uiScale);
+      text.setTextColor(selected ? ACCENT : TEXT);
+      text.setPaddingRelative(inMenu ? dp(10) : 0, dp(8), inMenu ? dp(10) : 0, dp(8));
+      text.setMinHeight(dp(44));
+      ViewGroup.LayoutParams layout = text.getLayoutParams();
+      if (layout != null) layout.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+      int width = picker.getWidth();
+      if (!inMenu) width -= picker.getPaddingStart() + picker.getPaddingEnd();
+      if (width > 0) text.setMaxWidth(width);
+      if (inMenu) {
+        StateListDrawable row = new StateListDrawable();
+        row.addState(new int[] { android.R.attr.state_pressed }, pickerSurface(PICKER_ACTIVE, ACCENT));
+        row.addState(new int[0], pickerSurface(selected ? PICKER_ACTIVE : Color.TRANSPARENT, Color.TRANSPARENT));
+        text.setBackground(row);
+      } else {
+        text.setBackground(null);
+      }
+      return text;
+    }
   }
 
   private void archive(String id) {
@@ -1634,6 +1794,46 @@ public final class MainActivity extends Activity {
                             new JSONObject()),
                     ignored -> {
                       if (selected.equals(id)) select("");
+                    },
+                    false))
+        .show();
+  }
+
+  private void resetSelectedConversation() {
+    if (api == null || conversation == null || selected.isEmpty()) return;
+    if (!conversation.isNull("activeTurnId")
+        || "starting".equals(conversation.optString("status"))
+        || "uncertain".equals(conversation.optString("status"))
+        || "disconnected".equals(conversation.optString("status"))) {
+      notice("Finish or stop active work before resetting this conversation.");
+      return;
+    }
+    ApiClient client = api;
+    String id = selected;
+    new AlertDialog.Builder(this)
+        .setTitle("Reset conversation?")
+        .setMessage(
+            "Start fresh with the same name, folder, model, and reasoning? The current conversation will be archived and remain available in Archived History.")
+        .setNegativeButton("Cancel", null)
+        .setPositiveButton(
+            "Reset",
+            (dialog, which) ->
+                action(
+                    () ->
+                        client.request(
+                            "/conversations/" + ApiClient.segment(id) + "/reset", new JSONObject()),
+                    result -> {
+                      if (!(result instanceof JSONObject)) {
+                        problem("The desktop returned an invalid reset response. Refresh and try again.");
+                        return;
+                      }
+                      String replacement = ((JSONObject) result).optString("id");
+                      if (replacement.isEmpty()) {
+                        problem("The desktop returned no replacement conversation. Refresh and try again.");
+                        return;
+                      }
+                      select(replacement);
+                      notice("Conversation reset. The previous transcript is available in Archived History.");
                     },
                     false))
         .show();
@@ -1852,7 +2052,7 @@ public final class MainActivity extends Activity {
     panel.addView(scale, match());
 
     settingsSection(panel, "Application");
-    settingsAction(panel, "Check for updates", this::checkForUpdates);
+    settingsAction(panel, "Check for updates", () -> updater.check(true));
     android.widget.CheckBox updates = new android.widget.CheckBox(this);
     updates.setText(R.string.check_updates_on_startup);
     updates.setTextColor(TEXT);
@@ -1905,18 +2105,15 @@ public final class MainActivity extends Activity {
     LinearLayout card = column();
     card.setPadding(dp(8), dp(4), dp(8), dp(4));
     card.setBackgroundColor(CARD);
-    card.addView(label(name + "\n" + origin + "\n" + status, 14), match());
+    ApiClient client = connections.get(origin);
+    String address = client == null ? origin : client.address();
+    card.addView(label(name + "\n" + address + "\n" + status, 14), match());
     LinearLayout actions = row();
     actions.addView(button("Usage and resets", v -> showServerUsage(origin)));
     actions.addView(button("Open", v -> activateSavedServer(origin)));
-    actions.addView(
-        button(
-            "Unpair",
-            v -> {
-              if (active) unpairServer();
-              else unpairSavedServer(origin);
-            }));
+    actions.addView(button("Unpair", v -> confirmUnpair(origin)));
     card.addView(actions, match());
+    settingsAction(card, "Update address", () -> showUpdateAddress(origin, null));
     LinearLayout.LayoutParams layout = match();
     layout.setMargins(0, dp(6), 0, 0);
     panel.addView(card, layout);
@@ -1927,15 +2124,13 @@ public final class MainActivity extends Activity {
       JSONObject saved = store.activate(origin);
       api = connections.get(origin);
       if (api == null) {
-        api =
-            new ApiClient(
-                saved.getString("origin"), saved.getString("token"), saved.optString("pin"));
+        api = ApiClient.fromSaved(saved);
         connections.put(origin, api);
       }
       serverName = connectionNames.getOrDefault(origin, saved.optString("name", api.origin));
       connectionNames.put(origin, serverName);
       connected = connectionStates.getOrDefault(origin, false);
-      selected = store.selected(api.origin);
+      selected = store.selected(api.stateKey);
       conversation = null;
       answers.clear();
       showChat();
@@ -1944,52 +2139,185 @@ public final class MainActivity extends Activity {
     }
   }
 
-  private void unpairSavedServer(String origin) {
+  private void showUpdateAddress(String origin, String scanned) {
+    ApiClient client = connections.get(origin);
+    if (client == null) return;
+    EditText input = new EditText(this);
+    input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+    input.setSingleLine(true);
+    input.setHint("HTTPS address or pairing string");
     try {
-      JSONObject saved = store.connection(origin);
-      ApiClient client =
-          new ApiClient(
-              saved.getString("origin"), saved.getString("token"), saved.optString("pin"));
-      action(
-          () -> client.request("/logout", new JSONObject()),
-          ignored -> {
-            try {
-              store.remove(origin);
-              connections.remove(origin);
-              connectionNames.remove(origin);
-              connectionStates.remove(origin);
-              connectionErrors.remove(origin);
-              showSettings();
-            } catch (Exception exception) {
-              problem("The saved server could not be removed.");
-            }
-          },
-          false);
+      if (scanned == null) input.setText(client.address());
+      else {
+        ApiClient decoded = client.atUpdatedAddress(scanned);
+        input.setText(decoded.address());
+        decoded.close();
+      }
     } catch (Exception exception) {
-      problem("The saved server could not be opened. Pair with it again.");
+      input.setText(client.address());
+      input.setError(safeError(exception));
+    }
+    LinearLayout content = column();
+    content.setPadding(dp(24), dp(8), dp(24), 0);
+    content.addView(input, match());
+    AlertDialog dialog = new AlertDialog.Builder(this)
+        .setTitle("Update address")
+        .setMessage("Enter the new address for this server, or scan its pairing QR.")
+        .setView(content)
+        .setNegativeButton("Cancel", null)
+        .setNeutralButton("Scan QR", (ignored, which) -> {
+          addressScanOrigin = origin;
+          startActivityForResult(new Intent(this, QrScanActivity.class), 44);
+        })
+        .setPositiveButton("Verify and save", null)
+        .show();
+    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+      try {
+        ApiClient candidate = client.atUpdatedAddress(input.getText().toString());
+        dialog.dismiss();
+        verifyUpdatedAddress(client, candidate);
+      } catch (Exception exception) {
+        input.setError(safeError(exception));
+      }
+    });
+  }
+
+  private void verifyUpdatedAddress(ApiClient previous, ApiClient candidate) {
+    AlertDialog checking = connectionProgress("Checking address", "Verifying the saved pairing at the new address…");
+    previous.pauseRelay(true);
+    network.execute(() -> {
+      String failure = null;
+      try {
+        if (!(candidate.connectionRequest("/conversations", null) instanceof JSONArray))
+          throw new IllegalStateException("The address did not return a PocketAgent conversation list.");
+      } catch (Exception exception) {
+        failure = safeError(exception);
+      }
+      String result = failure;
+      ui.post(() -> {
+        checking.dismiss();
+        if (isFinishing() || isDestroyed() || connections.get(previous.origin) != previous) {
+          candidate.close();
+          return;
+        }
+        String message = result;
+        if (message == null) {
+          try {
+            store.updateAddress(previous, candidate);
+          } catch (IllegalArgumentException | IllegalStateException exception) {
+            message = exception.getMessage();
+          } catch (Exception exception) {
+            message = "The saved connection could not be updated.";
+          }
+        }
+        if (message != null) {
+          candidate.close();
+          previous.pauseRelay(false);
+          new AlertDialog.Builder(this)
+              .setTitle("Address wasn’t updated")
+              .setMessage(message)
+              .setNegativeButton("Close", null)
+              .setPositiveButton("Try again", (ignored, which) -> showUpdateAddress(previous.origin, null))
+              .show();
+          return;
+        }
+        String name = connectionNames.getOrDefault(previous.origin, previous.origin);
+        removeClient(previous);
+        connections.put(candidate.origin, candidate);
+        connectionNames.put(candidate.origin, name);
+        connectionStates.put(candidate.origin, true);
+        if (api == previous) {
+          api = candidate;
+          connected = true;
+          polling = false;
+          submitting = false;
+        }
+        showSettings();
+        notice("Address updated. Pairing kept.");
+      });
+    });
+  }
+
+  private AlertDialog connectionProgress(String title, String message) {
+    return new AlertDialog.Builder(this).setTitle(title).setMessage(message).setCancelable(false).show();
+  }
+
+  private void confirmUnpair(String origin) {
+    ApiClient client = connections.get(origin);
+    if (client == null) return;
+    new AlertDialog.Builder(this)
+        .setTitle("Unpair server?")
+        .setMessage("PocketAgent will try to revoke this phone’s access on the desktop.")
+        .setNegativeButton("Cancel", null)
+        .setPositiveButton("Unpair", (ignored, which) -> unpair(client))
+        .show();
+  }
+
+  private void unpair(ApiClient client) {
+    AlertDialog checking = connectionProgress("Unpairing", "Checking whether the server can revoke access…");
+    client.pauseRelay(true);
+    network.execute(() -> {
+      boolean revoked;
+      ApiClient request = null;
+      try {
+        request = ApiClient.fromSaved(store.connection(client.origin));
+        if (!request.token.equals(client.token)) throw new IllegalStateException("Connection changed.");
+        request.connectionRequest("/logout", new JSONObject());
+        revoked = true;
+      } catch (Exception exception) {
+        revoked = exception instanceof ApiClient.ApiError && ((ApiClient.ApiError) exception).status == 401;
+      } finally {
+        if (request != null) request.close();
+      }
+      boolean confirmed = revoked;
+      ui.post(() -> {
+        checking.dismiss();
+        if (isFinishing() || isDestroyed() || connections.get(client.origin) != client) return;
+        if (confirmed) {
+          forgetClient(client, "Server unpaired.");
+        } else {
+          client.pauseRelay(false);
+          new AlertDialog.Builder(this)
+              .setTitle("Couldn’t confirm revocation")
+              .setMessage("You can remove the saved connection from this phone. To revoke its old access, open Devices on the desktop.")
+              .setNegativeButton("Keep connection", null)
+              .setPositiveButton("Forget on this phone", (ignored, which) ->
+                  forgetClient(client, "Connection forgotten. Revoke old access in Devices on the desktop."))
+              .show();
+        }
+      });
+    });
+  }
+
+  private void forgetClient(ApiClient client, String message) {
+    if (connections.get(client.origin) != client) return;
+    try {
+      store.remove(client.origin, client.token);
+      removeClient(client);
+      if (api == client) {
+        api = null;
+        conversation = null;
+        selected = "";
+        send = null;
+        JSONObject next = store.load();
+        if (next == null) showPairing();
+        else activateSavedServer(next.getString("origin"));
+      } else {
+        showSettings();
+      }
+      notice(message);
+    } catch (Exception exception) {
+      client.pauseRelay(false);
+      problem("The saved server could not be removed.");
     }
   }
 
-  private void unpairServer() {
-    ApiClient client = api;
-    action(
-        () -> client.request("/logout", new JSONObject()),
-        ignored -> {
-          try {
-            store.remove(client.origin);
-          } catch (Exception ignoredError) {
-          }
-          connections.remove(client.origin);
-          connectionNames.remove(client.origin);
-          connectionStates.remove(client.origin);
-          connectionErrors.remove(client.origin);
-          api = null;
-          conversation = null;
-          selected = "";
-          send = null;
-          showPairing();
-        },
-        false);
+  private void removeClient(ApiClient client) {
+    connections.remove(client.origin);
+    connectionNames.remove(client.origin);
+    connectionStates.remove(client.origin);
+    connectionErrors.remove(client.origin);
+    client.pauseRelay(true);
   }
 
   private void showServers() {
@@ -2206,8 +2534,8 @@ public final class MainActivity extends Activity {
                                     "/conversations/" + ApiClient.segment(id) + "/scheduled",
                                     new JSONObject().put("text", text).put("dueAt", due).put("clientMessageId", java.util.UUID.randomUUID().toString())),
                             result -> {
-                              if (store.draft(client.origin, id).equals(text))
-                                store.draft(client.origin, id, "");
+                              if (store.draft(client.stateKey, id).equals(text))
+                                store.draft(client.stateKey, id, "");
                               if (selected.equals(id) && composer.getText().toString().equals(text))
                                 composer.setText("");
                                refresh();
@@ -2294,12 +2622,28 @@ public final class MainActivity extends Activity {
   }
 
   private String safeError(Exception exception) {
-    if (exception instanceof ApiClient.ApiError || exception instanceof IllegalArgumentException)
+    if (exception instanceof ApiClient.ApiError)
+      return exception.getMessage() + "\n\nNetwork diagnostic: the HTTPS server and selected port responded. This is an API or pairing response, not a blocked-port failure.";
+    if (exception instanceof IllegalArgumentException || exception instanceof RelayConnection.ConnectionError)
       return exception.getMessage();
     if (exception instanceof javax.net.ssl.SSLException)
       return "Desktop identity or HTTPS verification failed. Check the phone clock and server"
                  + " address. If the desktop key changed, scan a fresh QR on that desktop. No"
                  + " connection was trusted automatically.";
+    if (exception instanceof UnknownHostException)
+      return "The server address could not be resolved. Check the LAN IP or hostname in the pairing string."
+          + " No TCP port or firewall test was reached.";
+    if (exception instanceof NoRouteToHostException)
+      return "The phone has no route to the server address. Check that both devices are on the same LAN"
+          + " and that Wi-Fi client isolation is disabled. No TCP port or firewall test was completed.";
+    if (exception instanceof SocketTimeoutException)
+      return "The TCP connection to the server timed out. The address was not reachable within the timeout;"
+          + " check the selected port, router forwarding, Wi-Fi isolation, and Windows Firewall. A timeout"
+          + " does not prove which one blocked it.";
+    if (exception instanceof ConnectException)
+      return "The server host was reached, but the TCP connection was refused. The selected port is reachable"
+          + " at the host, but no listener accepted it; check that PocketAgent is running and listening on that port."
+          + " Windows Firewall did not silently drop this attempt.";
     return "Could not reach the desktop. Check the IP and port, that the server is running, router"
         + " TCP forwarding, and Windows Firewall. Test over cellular; some routers cannot"
         + " access their own public IP from Wi-Fi.";

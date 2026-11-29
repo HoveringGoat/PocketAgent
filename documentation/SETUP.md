@@ -2,236 +2,184 @@
 
 ## Use the packaged native apps
 
-Current release: **Android 0.4.3 / desktop-server 0.3.11**. Install the 0.4.3 Android app and 0.3.11 desktop app for QR/pairing-string enrollment. Existing saved connections remain available, but new pairing uses the full string rather than a six-digit entry.
-
-Release files are grouped together:
-
-```text
-artifacts/releases/0.2.2/
-  desktop/PocketAgent.Desktop.exe
-PocketAgent-0.2.2-desktop.zip
-PocketAgent-0.2.2-desktop.zip.sha256
-PocketAgent-0.2.2-Setup.exe
-android/PocketAgent-0.2.2-android.apk
-android/PocketAgent-0.2.2-android.apk.sha256
-```
-
-Extract the ZIP and run the executable inside its desktop folder. The Windows package is self-contained; no .NET runtime, Node or source checkout is required. Install the signed APK over the existing phone app using the same signing identity; no uninstall/data reset is needed. Desktop Settings displays the running version and executable path so shortcuts to old builds can be identified. The Rust executable and installer use the committed PocketAgent pocket/terminal icon. The Rust client uses the live Codex model catalog and falls back to a supported catalog model when the local Codex configuration names a model unavailable to the signed-in account.
-
-Finish active work and close the old desktop before starting the new version. Saved state is under LocalAppData/PocketAgent, outside release folders. Closing a server ends its provider process; pending schedules wait for startup. An upgrade does not preserve in-flight execution. The running 0.1.9 artifact folder was left at its original path because it is in use; older artifacts were grouped without deletion. GitHub Releases and built-in update checks remain future work.
+Install the desktop/server package and Android APK from the same release. The desktop package is self-contained and stores saved state under `%LOCALAPPDATA%/PocketAgent`, outside the release directory. Close the prior desktop before starting an upgrade so its provider process and listener are released.
 
 ## Desktop setup and permissions
 
-Choose a default working folder in Settings; new conversations can choose another folder. Leave the Codex executable override empty to discover the installed VS Code native binary, or enter an explicit native path. The binary is launched locally and never bundled in releases.
+Choose a default working folder in Settings. New conversations can select another existing local folder. Leave the Codex executable override empty to use the installed provider discovery order, or enter an explicit native executable path. The resolver prefers the newest stable VS Code Codex extension before a native CLI on `PATH`, so use the override when the CLI is the current installation you intend to run. Provider credentials remain on the desktop and are never packaged.
 
-Choose Use Codex settings (inherit), Ask for approval (workspace writes and on-request approvals), or Full access (unrestricted filesystem/network and no command prompts, subject to managed restrictions). Stop, save and start to apply permission changes. Provider sign-in stays on the desktop.
+Settings includes **Codex Platform API key**. Paste a replacement while the server is stopped, choose the environment-variable name used by the provider (normally `OPENAI_API_KEY`), and select **Save API key**. PocketAgent stores the value in Windows Credential Manager and injects it only when launching the selected Codex executable. It is never saved in `desktop.json`, logged, copied, or included in relay/mobile data. **Remove saved key** disables the PocketAgent override and returns to the inherited environment or Codex-managed sign-in store. After changing the key, start the server and use **Check Codex connection** followed by **Test inference access**.
 
-### Check Codex sign-in and model compatibility
+The connection check identifies the running executable, authentication mode, credential source, configured provider/model and model catalog without running inference. **Test inference access** performs one real provider request and may consume usage; it is the only check that proves the key's project can use the selected model. If it reports that the project tied to the API key is unauthorized, grant the project model access or replace the key with one from the intended project, restart Codex and run the test again. PocketAgent cannot change OpenAI project permissions. Usage limits may be shown as unavailable for Platform API-key authentication because the ChatGPT-only rate-limit method is not applicable; PocketAgent stops polling that method and offers a manual retry.
 
-Start the server and click Check Codex sign-in. Diagnostics read account/config/model metadata through the same local process; they do not generate model responses. Catalog presence is not inference verification. The desktop model picker searches readable model names and shows the technical model ID beneath each choice. When the installed Codex app-server advertises supported reasoning efforts, the conversation model dialog also offers a per-conversation reasoning setting with friendly labels; "Use model default" clears the override.
+The **Update the VS Code Codex extension when PocketAgent starts** setting is off by default. When enabled, PocketAgent checks for an extension update before starting its local server so Codex can launch directly on the new executable. `CodexExtensionUpdateService` queries the VS Code Marketplace by extension name and product target, reads version and pre-release metadata, and selects a stable version for the host's Windows architecture. The **Check for Codex extension updates now** button performs the same install check manually regardless of the startup setting. Both update checks immediately show an animated progress bar and disable their check button. The Codex status shows the target version during installation. Empty or malformed Marketplace responses appear in Settings and `desktop.log`. Installation is deferred while a conversation is active, and explicit Codex executable overrides take precedence.
+
+When opening Settings or finishing an extension check, PocketAgent compares the running Codex executable with the version available on disk. If a newer one is installed, Settings shows both versions and **Restart using updated Codex version**, including for extensions updated directly through VS Code. With startup auto-update enabled, PocketAgent also attempts this switch if the server is already running. The switch restarts the local server with its current configuration. It reserves the idle server before stopping so new conversation turns can retry once the server returns. If work is active, the button becomes available after it finishes. The status confirms the replacement executable after Codex initializes.
+
+Permission mode is desktop-owned: inherit Codex settings, ask for workspace-write/on-request approvals, or full access. Stop, save and restart before changing the mode. The provider model picker uses the live catalog and never silently substitutes a model.
 
 ## Direct internet (IP and port)
 
-Only one chosen chat port needs forwarding. **No public CA, port 80/443, Caddy edits, domain or relay is needed.**
+Only the selected HTTPS chat port needs forwarding. No public CA, port 80/443, Caddy change or cloud service is required.
 
-1. Finish active work and stop the server. Open Settings > Set up direct internet (IP + port).
-2. Choose the desktop LAN address and your router public IPv4. Detect public IP is optional: only clicking it queries api.ipify.org, without chat, credentials or pairing information. A VPN may report its exit address; compare with the router WAN address.
-3. Choose the external chat port (for example 5147) and save. Setup generates a local server certificate with a persistent private identity key. It does not contact a certificate authority.
-4. Forward that external TCP port to the desktop LAN address and internal listener port. Allow that listener through Windows Firewall. Reserve the LAN address in the router. Do not move your existing 80/443 forwards.
-5. Start the server, open Devices, then pair the phone as below. To test internet reachability, turn phone Wi-Fi off before connecting.
+1. Stop the server and open Settings > Set up direct internet.
+2. Select the desktop LAN address and router public IPv4. Public-IP lookup is explicit and credential-free.
+3. Confirm the selected listener port; PocketAgent uses this same port for the public address and creates a persistent local certificate identity.
+4. Forward that TCP port to the desktop and approve the one-time Windows Firewall rule named `PocketAgent inbound TCP <port>`.
+5. Start the server, open Devices and pair the phone. Test cellular reachability with Wi-Fi disabled.
 
-On the first start after choosing a non-loopback listener, PocketAgent offers to create one Windows Firewall rule for the configured chat port. Approve it once with the Windows elevation prompt. The rule is named `PocketAgent inbound TCP <port>` and is tied to the port rather than the release executable, so future desktop versions do not require another exception. Declining leaves the server available for local-only use, but Windows Firewall or the router may block phone connections. If you change the listener port, approve the new port rule once.
+CGNAT and double NAT require router/ISP changes. Local diagnostics verify listener, TLS identity and API behavior. Test outside reachability over cellular. If the desktop moves from Wi-Fi to Ethernet, check that the router forwards the port to the desktop’s current LAN address. Use [connection recovery](#update-a-saved-connection) when a client’s saved endpoint changes.
 
-A CGNAT/private WAN address needs ISP/router changes to permit direct inbound access. Double NAT needs both routers configured. Local diagnostics check the listener, certificate identity, exact Host and API; they cannot certify outside reachability. No silent relay fallback exists.
+## Relay mode
 
-Public-IP changes require setup again and a new phone origin; the desktop key is preserved, but saved tokens are never forwarded to a changed origin. On home Wi-Fi, using the public address requires router NAT loopback support; otherwise use cellular or configure a separate LAN connection.
+Relay mode lets a locked-down desktop reach the relay node over an outbound WebSocket. Use a network address the remote desktop can reach for the relay node. For LAN use, configure HTTPS under **Settings > Advanced certificate settings > Set up Wi-Fi connection**. For internet use, follow the [direct internet](#direct-internet-ip-and-port) setup on the relay node and forward its HTTPS port. A loopback listener is useful when testing on one computer.
 
-### Relay mode status
+1. On the relay desktop, turn the server **OFF** and choose **Host relay node** under **Settings > Relay mode**. Save settings, then turn the server **ON**. The host panel shows the WebSocket address and warns when that address works only on the same computer.
+2. Select **Copy client enrollment** and transfer the complete string privately to the desktop that runs Codex. It contains the host credential, encryption key, and the certificate pin for directly hosted HTTPS.
+3. On the Codex desktop, turn the server **OFF** and choose **Connect to relay**. Paste the string and select **Save enrollment**. Turn the server **ON** and look for **Connected to relay**. Client mode uses a loopback listener and an outbound relay connection, so it starts without an inbound firewall prompt even if LAN or direct internet settings are saved. If it shows **Retrying**, check reachability to the node address and confirm the enrollment came from that node.
+4. On the connected Codex desktop, open **Devices** to show the relay pairing QR. In Android PocketAgent, open **Add server**, scan the QR, and tap **Connect**. You can also copy and paste the full pairing string. Use desktop 0.3.19 or later on both desktops and Android 0.4.6 or later. The phone reaches the relay node's HTTPS address. The connected desktop remains responsible for device access and conversation permissions.
+5. For custom .NET clients, the node still offers **Copy .NET client credentials** and the connected desktop offers **Copy device pairing ticket** in their respective advanced panels. Submit the ticket as `code`, with a `deviceName`, in a JSON `POST /api/devices/pair`. The ticket expires after ten minutes or one use. The returned token authorizes protected API operations.
 
-The planned relay mode uses an unlocked PocketAgent server as a relay node. A locked-down remote desktop connects outbound to that relay; the phone connects to the relay and selects the attached remote host. This removes the inbound firewall requirement from the remote desktop, but the relay node itself must remain reachable. The Rust workspace now has authenticated WebSocket transport, including a native Rustls `wss://` loopback round trip. The Rust desktop persists one relay host/client enrollment bundle and shared application-session key under `%LOCALAPPDATA%/PocketAgent-rust/relay.json`, and displays that bundle while the relay is running so another host can be provisioned without opening the secrets file. Native Android/WPF relay clients and multi-enrollment management are not available in the current release.
+**Off** is the default and hides both setup panels. Saving **Off** pauses relay use and retains saved credentials. To change or remove a client enrollment, stop the server and choose **Replace enrollment** or **Unenroll** in **Connect to relay**. Unenrolling removes the saved upstream credentials and leaves the client ready to enroll again. Each node provisions one reusable host/client enrollment.
 
-## Connect over Wi-Fi
+### Update a saved connection
 
-While stopped, expand Advanced certificate settings and choose Set up Wi-Fi connection. Choose the desktop's private interface, save, and start. Pair using its QR/string. No CA certificate installation is required. Both devices must share a network that permits connections; guest isolation can block them. Configure direct internet instead when cellular access is required.
+On Android, open **Settings**, find the server card, and tap **Update address**. Enter the new HTTPS address or scan the current PocketAgent pairing QR for that server. For a relay connection, enter the relay node’s address. PocketAgent uses the QR to read the address and check the connection identity. It verifies the saved credential at the new endpoint before saving. The existing pairing, selected conversation, and drafts carry over. If verification fails, the previous endpoint stays saved.
 
-## Pair by QR or pairing string
+On a Windows desktop that connects to an upstream relay, turn its server **OFF**, then open **Settings > Relay mode > Connect to relay > Update relay address**. Enter the new address and choose **Verify and save**. PocketAgent checks TLS and authenticates to the relay with the saved enrollment. Turn the server back on after the address is saved. A connection that uses platform hostname trust can change its port while keeping the hostname. To change a hostname without a saved certificate pin, use a fresh pairing on Android or **Replace enrollment** on the Windows relay client.
 
-On desktop Devices, generate a fresh pairing QR. In the Android app, choose Scan pairing QR and grant camera access only if using the scanner. Alternatively click Copy pairing string on desktop and paste the entire string into the phone's Pairing string field. Both methods use exactly the same payload.
+**Unpair** on Android asks the desktop to revoke this phone’s access. If the request fails, **Forget on this phone** removes the saved connection locally. Open **Devices** on the desktop to revoke access there.
 
-Optionally name the server (Work/Personal), review the device name and tap Connect. **There is no additional code to type.** A QR/string is a ten-minute, single-use enrollment credential. Regenerating it invalidates the prior one; after successful use, generate another for the next device. Treat screenshots and copied strings as temporary passwords and clear the clipboard after transferring. Obtain the payload from your own desktop, not an untrusted website or message.
+If a pairing QR points to the public address and the phone reports a refused connection after a switch to Ethernet, check that the gateway’s existing TCP forward targets the Ethernet address. Test the public address from the phone with Wi-Fi off. If it works over cellular, use a local address on the LAN when the gateway cannot route connections back through its public address.
 
-The payload includes the exact HTTPS origin, a SHA-256 public-key fingerprint and a random 256-bit pairing ticket. The app verifies that key, certificate validity, server-auth purpose and IP/hostname before sending the ticket. It then stores the origin-bound pin and bearer token in its Android Keystore-encrypted vault. A different key is rejected even if it has a publicly trusted certificate. Redirects are rejected. No fingerprint is silently learned over the network.
+For PocketAgent 0.3.47, changing the listener address while keeping the same public address can leave the old LAN address in the HTTPS certificate. To refresh both addresses while keeping the pairing key, turn the server off. Run **Set up Wi-Fi connection** in **Advanced certificate settings** and select the Ethernet address. Then run **Set up direct internet**, select the same Ethernet address, and restore the public address and port before starting the server. On the home network, use **Update address** with the Ethernet HTTPS address to reach the desktop directly.
 
-The managed certificate renews locally with the same key, so ordinary renewal does not require re-pairing. If the private identity key is lost/replaced, restore the key or scan a new QR on that desktop. A missing identity key beside an existing managed certificate is an error, not permission to silently create another identity. Expired certificates fail closed. Legacy saved connections without pins keep their former system/owner-installed trust until re-paired; new pinned connections never fall back to it.
+The server can also be configured through `PocketAgent__Relay__*` settings. A network relay uses `wss://`. Without a configured pin, the client uses platform certificate trust. Plain `ws://` is supported for loopback. Two focused checks cover desktop and transport behavior:
 
-The desktop key and server.pfx remain private. Do not export them to the phone or include them in a release. Revoke lost devices in desktop Devices. QR pairing does not broaden the Codex agent's approval/permission boundaries.
+```powershell
+dotnet run --project tests/PocketAgent.DesktopChecks -- --relay-setup
+dotnet run --project tests/PocketAgent.RelayChecks
+```
+
+The desktop check starts the real relay node and outbound service over pinned WSS on separate loopback ports. It moves the node to a new port, verifies that the saved enrollment reconnects, and checks Settings at minimum and larger window sizes. The transport check exercises two sequential encrypted requests through the relay. Test reachability from the remote network after configuring a public endpoint.
+
+To verify phone pairing on an isolated emulator, install the Android debug APK, set `POCKETAGENT_TEST_ANDROID` to the emulator serial, and run:
+
+```powershell
+dotnet run --project tests/PocketAgent.DesktopChecks -- --relay-setup --android-relay
+```
+
+The check uses ADB reverse, decodes the Windows-generated QR in the Android app, pairs through Add server, verifies an endpoint move through a second forwarded port, and checks failed address verification, offline removal, and online device revocation.
+
+## Wi-Fi and device pairing
+
+While stopped, choose a private interface under Wi-Fi setup and start the server. On Devices, generate a fresh QR or copy the complete pairing string. Android scans or pastes the payload; there is no second code. Each ticket is single-use and expires after ten minutes. Treat QR images and copied strings as temporary passwords. Revoke lost devices in Devices.
 
 ## Android servers and conversations
 
-Appearance settings are available from the main Settings page on Android and desktop. Compact (90%), Comfortable (100%), Plus (110%), and Large (120%) presets are stored locally and apply to fonts and primary controls without changing server or conversation data.
+Android stores each server's origin, pin and bearer token in its encrypted vault. Servers keep separate tabs, drafts, usage and uncertain-delivery state. The selected conversation exposes Rename, Model/reasoning, Pin, Archive, Reset and archived-history actions. Reset confirms before creating a clean conversation with the same name, folder, model, reasoning, pin state and device access; the previous transcript is archived rather than deleted. Devices are paired globally; conversation access is granted separately by the desktop. Ungranted devices cannot see a conversation.
 
-Current navigation uses the Settings gear for a full page listing all paired servers uniformly, per-server actions, add-server access, and inline application information. Usage and reset details are opened from the relevant server card, so Personal and Work quotas remain separate. Paired servers remain connected and poll independently; switching the visible workspace does not disconnect another machine. Conversation tabs visually join the open pane; its title strip contains rename, model/reasoning, archive, and archived-history actions. The active tab has the outlined top/side boundary while inactive tabs keep a lower divider. The status/model row, composer, Send, and timer controls share one full-width bottom control panel. Scheduling is created or reviewed from the timer button beside Send; its pending count appears beside the timer, and tapping it with an empty composer opens the review/cancel dialog. When a conversation is selected, the **Access** action appears beside the other conversation actions and opens that conversation's device checklist; the Devices page is for pairing and device-wide revocation. Ungranted devices do not see that conversation.
+Messages preserve user, assistant and activity roles. Assistant and user message text is rendered as selectable Markdown on Android, including headings, emphasis, code, quotes, lists, tables, and safe HTTP(S) links; streamed assistant updates use the same renderer. Commands and provider activity remain collapsed. History is bounded and cursor-paginated; refreshing does not replay a prompt. Images are fetched through the authenticated conversation image endpoint.
 
-Open the gear to view the full Settings page, then use the unified server list to switch saved machines or add a new one. Each origin has its own encrypted device token, tabs, draft and uncertain-delivery state. Adding a connection opens pairing; unpairing one server does not remove other saved servers. The selected conversation pane contains compact actions for Rename, Model/reasoning, Pin/unpin, Archive, and archived-history immediately beside the new-conversation button; the global header shows the server machine and selected working directory. + opens working-folder and optional model choices; it never asks for a name. **Browse folders** navigates the home machine's local drives; **Use this folder** selects the current directory. You can also enter an absolute desktop path. Paired owner devices can select existing local directories accessible to the desktop account; host permission settings remain desktop-owned. A conversation's folder stays fixed after creation. The desktop Settings repository remains the creation default. There is no sidebar or decorative footer.
+## Desktop conversations
 
-Use **⋮ > Choose model**, or tap the context row above the composer, to select from that server's available models. Finish or stop work before changing it. The choice applies to this conversation's future messages, including queued messages when they dispatch. Other conversations and global Codex settings keep their choices. An omitted creation choice uses Codex settings; an unavailable model is never silently substituted. Desktop has the equivalent model button beside the title.
+Drag one PNG or JPEG from File Explorer over **Message Codex**. When the composer highlights and says **Drop image to attach**, release the file to preview it. You can edit the caption or remove the image before sending. If the hovered file is unsupported or a draft already has an image, the composer shows what to do.
 
-Use **⋮ > Archive conversation** to remove an idle conversation from the tab bar. The confirmation explains that pending scheduled messages are canceled. Active/unconfirmed work and in-flight schedule delivery must finish first. **⋮ > Archived conversations** offers Restore. History remains intact, and restoring does not resend canceled jobs. Desktop has Archive beside the title and Archived beside the tab bar. Provider transcripts are not permanently deleted.
+Copy an image or screenshot and paste it into **Message Codex** with Ctrl+V or the Paste menu. On Android, long-press the composer and choose **Paste**, or paste an image from a compatible keyboard. Check the thumbnail, choose **Remove image** if needed, then send it with or without a caption. Each draft holds one pasted image and keeps it until Send succeeds, you remove it, or you close the app. On Android, image paste requires desktop/server 0.3.45 or later. If you connect through a separate relay node, update it to 0.3.45 or later too so it can carry larger images. Remove the image to schedule the text.
 
-Your messages use chat bubbles aligned to the trailing edge; assistant prose uses the plain transcript background. Messages use local timestamps, grouped by minute; older history without trustworthy timing remains untimestamped. Version 0.1.4 explicitly decodes Codex subprocess output as UTF-8, fixing corrupted punctuation, accented letters and emoji from Windows native launches. The bottom context row displays status, model, host/directory and elapsed/completed work time. The Send label stays unchanged while a conversation is running; new input augments that expected active turn. If the turn changed, the draft remains for explicit resubmission. Typing while a send is acknowledged is preserved. Closing the phone does not stop work. Returning to the app reconciles history and requests without replaying input.
+Open **Edit conversation** from the pencil icon beside the conversation tabs to rename or pin the conversation, or manage device access. The **Reset conversation** icon starts a clean Codex thread with the same name, folder, model, reasoning, pin state and device access after confirmation, then archives the old transcript. Reset is unavailable while work or scheduled delivery is active. The status bar shows elapsed work, model, and reasoning. The Stop icon is available during an active turn.
 
-Approvals/questions remain explicit. Supported one-time approvals cannot broaden scope or answer stale requests. Unsupported host interactions are visible and can be interrupted; complete their setup on the desktop. Neither Full access nor steering changes these protocol checks.
+When the desktop starts its local server, it opens the Sessions page and restores the last conversation selected on that desktop after the session list loads. If that conversation was archived, removed, or unavailable during configuration migration, the desktop opens the non-archived conversation with the newest activity instead. The desktop remembers its normal window position and size, restores maximized state, and ignores saved bounds that are no longer visible on any monitor.
 
-## Per-conversation reasoning
+On desktop or Android, open **Model and reasoning** on the conversation. The two dropdowns use the PocketAgent palette, highlight the selected row, and wrap long model names. The available reasoning levels update when you choose another model. Choose **OK** to save both settings for future turns and scheduled work. Close the desktop dialog or use Android Back to leave the saved settings as they were. The conversation status shows the actual values when Codex reports them and **Unavailable** when a value cannot be resolved. Android 0.4.10 uses the combined save endpoint on desktop/server 0.3.42 or later.
 
-The model picker is per conversation. When the installed Codex app-server advertises supported reasoning efforts, the desktop model dialog and Android connection menu expose those levels plus **Use model default**. The selected value is stored with that conversation and sent on future turns; changing models clears an unsupported override. If the provider does not advertise levels, PocketAgent reports that instead of guessing.
+Scroll up to read earlier messages while work continues and select **Jump to latest** to follow new output again. Expand an activity group to see the individual actions. Select text in messages, formatted agent replies, activity details, or conversation errors and press **Ctrl+C** to copy it. Select an image thumbnail to open the image at a larger size. Click back inside the main window to dismiss the viewer. The first click closes the viewer and a second click can activate the control underneath. The same dismissal works when the image needs an external viewer.
 
-## 0.2.1 release status
+In the desktop composer, Up on the first line moves the caret to that line's start, and Down on the last line moves it to that line's end. Arrows between interior lines retain normal multiline movement.
 
-The 0.2.2 release includes the direct desktop updater handoff, updater diagnostics, desktop release-note display, startup/update preferences, the fixed clickable scheduling control and the public GitHub release channel. Android checks the latest published release once on app startup and offers to open its release page when a newer version exists. APK installation remains user-confirmed.
+Under **Settings > Interface**, choose **Enter sends** (default), **Shift+Enter sends**, or **Send button only**. The other Enter shortcut inserts a new line. Ctrl+Enter sends in the first two modes and inserts a new line in Send button only mode. The Send button tooltip shows the current keys. Android keeps its existing composer behavior.
+
+**Chat scroll sensitivity** adjusts wheel travel in the desktop conversation history from 25% to 250% of the Windows wheel setting. At 100%, the app uses the normal wheel distance with eased motion. Windows' reduced animation preference disables easing. The composer has its own scrollbar. Interface preferences save immediately, including while the server is running.
+
+Desktop Settings groups the remaining controls under **Network** (listener, Wi-Fi, direct internet and relay), **Codex** (working folder, executable, credentials and permissions), and **Startup & Updates** (app launch and PocketAgent updates). Each tab scrolls independently. The shared Save settings button applies these changes while the server is stopped.
+
+The focused desktop conversation check uses the native WPF window and captures layouts at 800×580 and 1150×820 with Large scaling.
+
+```powershell
+dotnet run --project tests/PocketAgent.DesktopChecks -c Release -- --conversation-ui
+```
+
+The Android source check uses the pinned Gradle wrapper and JDK 17 or 21:
+
+```powershell
+Push-Location src/PocketAgent.Android
+./gradlew.bat :app:compileDebugJavaWithJavac --no-daemon
+Pop-Location
+```
 
 ## Usage and scheduled messages
 
-Desktop and Android summarize usage compactly, for example `5hr: 80% 8:14 PM | weekly: 20% 11/17/26`; hover or tap the line for full local reset timestamps.
-
-The usage line shows provider-reported five-hour/weekly percentage remaining. Tap it (or **⋮ > Usage and resets**) for local reset times. Missing or unsupported windows say unavailable. This is the same desktop account/process used for conversations. PocketAgent does not purchase credits or consume reset credits.
-
-If a known usage window is exhausted, Send acknowledges that the prompt is queued for after reset. With no reported reset time it says so and rechecks availability. A provider-reported quota failure before any known execution also queues the original prompt. Partial work and unknown delivery are not automatically repeated.
-
-Write a prompt, then choose the timer button beside Send in Android or **Schedule** on desktop. Select the local date/time. When pending jobs exist, the Android timer shows their count; tapping it with no draft opens the review/cancel dialog. **Scheduled messages** / **Queue** lists pending, submitted, canceled, failed and uncertain entries; pending entries can be canceled. Dispatch waits for an idle, confirmed conversation, so the chosen time is an earliest eligible time. Existing active work and approvals take priority.
-
-Schedules are persisted on the desktop and survive restarts. The desktop must be awake and the server running. Missed deadlines are reconsidered when it runs again; there is no wake timer or cloud execution. Revoking/expiring a device cancels its pending schedules. Submitted means Codex acknowledged receipt, not successful task completion. An uncertain dispatch is never replayed after restart: review history and explicitly create another message if needed.
-
-
-After a connected provider turn fails, the Rust desktop keeps the composer available so the user can inspect the error and explicitly retry; connection and disconnect failures still disable provider actions. Revoking a device refreshes the access checklist for the conversation currently selected instead of clearing that conversation context.
+Usage shows the provider's five-hour and weekly windows with local reset times. If a known window is exhausted, Send queues the prompt for the reset instead of knowingly submitting a quota failure. Scheduled messages survive desktop restarts, but the desktop must be awake and running. Unknown delivery is never automatically replayed.
 
 ## Build from source
 
-Use .NET SDK 10.0.404, JDK 17/21, Android SDK 34/build-tools 35.0.0 and the pinned Gradle wrapper. Node is test/format tooling only. Native QR uses QRCoder 1.8.0 on desktop and ZXing core 3.5.4 with Android camera2; no WebView, external scanner service or cloud image processing.
+Use .NET SDK 10.0.404, JDK 17/21, Android SDK 34/build-tools 35.0.0 and the pinned Gradle wrapper. Node is test/format tooling only.
 
 ```powershell
 .\scripts\Build.ps1 -Target Desktop -Publish
 .\scripts\Build.ps1 -Target Android
 .\scripts\Build.ps1 -Target All -Publish
-.\scripts\Start-Desktop.ps1
 ```
 
-Build-Android.ps1 accepts -GradleCommand for an existing matching installation and -DebugOnly to skip signing. Signing keys and the DPAPI-protected password stay under ignored .local/android-signing; preserve them for upgrades. The APK and ZIP are separate sibling artifacts, each with checksums. Build.ps1 -SkipAndroid remains supported for desktop iteration. Generate-Icon.ps1 regenerates the committed desktop icon asset.
+For a release, the expected path is the manually dispatched [Release workflow](../.github/workflows/release.yml). Open **Actions > Release > Run workflow**, choose the source ref (`main` or `dev`), choose `Desktop` or `Android`, and enter the version already recorded in that platform's project files. The workflow invokes the same platform-specific release script, so the release gate restores/builds the solution and focused checks before packaging or publishing, then exercises the packaged updater against a disposable installation. The test installer is compiled from the same setup script and payload with a separate app ID, no Windows uninstall registration, and no shortcuts. The release uploads the production installer and checksums. A failed gate stops the release.
 
-For a distributable release, run the release script separately for Desktop and Android. For example, first run `scripts/Release.ps1 -Version 0.3.5 -Target Desktop -Check` and `scripts/Release.ps1 -Version 0.3.5 -Target Android -Check`. This validates the .NET, Android, installer and (when publishing) GitHub CLI prerequisites without compiling. Add `-InstallPrerequisites` to let Windows Package Manager install missing Inno Setup 6 and/or GitHub CLI. Then publish Desktop with `scripts/Release.ps1 -Version 0.3.5 -Target Desktop -Publish -CommitChanges -Clean`, followed by Android with `scripts/Release.ps1 -Version 0.3.5 -Target Android -Publish -Clean`. Each command stages its own platform assets, checksums, release notes, and immutable `desktop-v<version>` or `android-v<version>` tag. `Target All` remains valid for local builds but is rejected for publishing. Release notes come from the matching platform changelog, and packaged clients show those notes when an update is available. Release directories are versioned and are not reused unless `-Clean` is supplied. Use `-CommitChanges` only when you explicitly want the script to stage and commit outstanding changes as `Release v<version>` before building; private-looking files are rejected and commits never happen by default. The script never embeds provider credentials, pairing data, signing keys or local paths in an artifact.
+Android release signing uses the protected GitHub Actions `release` environment. That environment requires approval before the Android job receives `ANDROID_KEYSTORE_B64` and `ANDROID_KEYSTORE_PASSWORD`. The workflow restores the keystore only under the runner's temporary directory, signs with `scripts/Build-Android.ps1 -CiSigning`, and removes the temporary signing directory after the build. Configure the environment under **Settings > Environments > release** with a required reviewer; do not commit the keystore, password, or an unencrypted copy of either value. The local release path continues to use `%APPDATA%\PocketAgent\secrets\android-signing\pocketagent.jks` and its `password.dpapi` file by default. Set `POCKETAGENT_ANDROID_SIGNING_DIRECTORY` to use another durable location. The keystore contains the Android app's long-lived private signing identity; back up both local files securely because a different identity prevents Android upgrades and requires users to uninstall the previous app.
 
-The desktop writes a rotating diagnostic log under `%LOCALAPPDATA%\PocketAgent\logs\desktop.log`. The embedded relay writes `%LOCALAPPDATA%\PocketAgent\logs\server.log` in the same directory. The server log records startup/shutdown, pairing/authentication outcomes, API failures, Codex process/RPC timing, heartbeat filtering decisions, schedule failures, and conversation/access transitions. Token-like values are redacted; message bodies, request parameters, pairing credentials, and provider stderr contents are not logged. Provider stderr is represented only by line-arrival and length records. The desktop updater runs as a separate bundled process. If an update closes the desktop app without restarting it, inspect `%TEMP%\PocketAgent-update.log`; the updater records download, checksum, replacement, restart and rollback failures there. Every non-`-Check` release run now executes a mandatory release test gate before release commits, packaging, or publication. It restores/builds the solution and focused checks, runs the conversation/session regressions, NetworkChecks, and DesktopChecks, then launches the packaged updater against a disposable installed-app directory served from a local HTTP endpoint. That installed-flow check verifies replacement, restart health, staging cleanup, rejects hidden directories in the package, and seeds a stale hidden transaction in the install to prove it is ignored; any failure stops the release and there is no bypass.
+With **Check for updates on startup** enabled, a newer desktop release with a checksum is offered when conversations become idle. **Install update** opens the download window. **Later** and closing the prompt leave the update available in Settings and suppress repeat offers for that version until the next launch. With automatic installation enabled, the download starts once conversations are idle. A minimized window defers manual approval until it is restored. Manual and periodic checks continue to report availability in Settings.
 
-If a client reports `codex: thread not loaded`, the desktop still serves the session list and usage and marks that conversation disconnected. The local conversation metadata is retained. Do not delete the PocketAgent database or automatically resend work: first make sure the same Codex executable and `CODEX_HOME` are being used, because the original thread may still be recoverable there. If the thread was actually deleted from Codex storage, PocketAgent cannot reconstruct its transcript from its metadata-only local record. An idle conversation can still be archived or restored from its local metadata while the Codex thread is unavailable.
+Desktop updates keep the main window open under a modal while the installer downloads and its SHA-256 checksum is verified. The modal shows a percentage when the download server supplies a content length. `UpdateDownloadDialog` receives progress over a per-update, current-user named pipe. The separately launched updater displays its own window before signaling readiness. The desktop checks for active work before downloading and again before authorizing installation and closing. An accepted startup offer stays queued if work begins during the download. The updater window stays visible during silent installation and restart, then closes after the launched desktop writes its version-matched startup confirmation. Preparation failures leave the desktop open. Install and startup failures leave a dismissible updater window with the log location documented below.
 
-For a manual desktop image check, run `dotnet run --project tests/PocketAgent.DesktopChecks/PocketAgent.DesktopChecks.csproj --no-build -c Release -- --interactive-image` after building the checks. The preview opens the current native desktop renderer with the repository's `deadspace.png` as a file-backed conversation image; click `View image: deadspace.png` and close the window when finished. Android and desktop use the same `images[].source` schema, but file-backed sources are resolved through the server conversation image endpoint before desktop decoding.
+### Development builds on GitHub Actions
 
-Organize-Artifacts.ps1 moves historical flat artifacts into release folders without deletion/overwrites. It skips running executables, checks targets remain under artifacts, and uses an atomic directory move. -WhatIf previews operations. A running old folder must remain until its application is closed. No runtime databases or keys are relocated.
+Every push to `dev` starts [Dev builds](../.github/workflows/dev-build.yml) on GitHub-hosted Windows Server 2025 runners. The Windows job uses the SDK in `global.json`, `scripts/Build.ps1 -Target Desktop -Publish`, and the repository's Inno Setup definition. The Android job uses JDK 17, the runner's Android SDK, and `scripts/Build-Android.ps1 -DebugOnly` to assemble and lint the debug APK.
 
-## Android visual preview
+Open the completed run under **Actions → Dev builds** and download the Windows installer or Android debug APK from **Artifacts**. Artifact names include the source commit SHA. These are test builds. Use the Android APK on an emulator or dedicated test device because each fresh runner uses a local debug signing key and Android enforces signing compatibility on upgrades.
 
-The repository includes a debug-only conversation preview with mocked servers,
-tabs, messages, running status, usage, and scheduled messages. It uses the same
-native Android renderer intended for the client; it is not a browser or
-TypeScript clone and is not included in release APKs.
+After both build jobs succeed, a cleanup job keeps the three newest `dev` runs with both artifacts available. It deletes build artifacts from runs older than those three. Newer partial runs keep their available artifacts so a failed build job can be retried. Run history and logs remain available. Artifacts also expire under the repository's age-based retention setting.
 
-Live conversation tabs use this same shared renderer. The preview is therefore
-also a regression check for the active-tab divider, overflow chevrons, server
-selector, pin action, and centered composer actions, not only a static mockup.
+The build jobs use read-only repository permissions. The cleanup job uses the workflow token with Actions write permission to delete artifacts. The release workflow uses the automatic `GITHUB_TOKEN` with `contents: write` only in the selected platform job. The Android job is the only job attached to the protected `release` environment, and the desktop job never receives Android signing secrets. Release runs are limited by the workflow to `main` and `dev`; protect those branches and release tags in GitHub repository settings. Dev artifacts remain ordinary public Actions artifacts, while published platform files are immutable, versioned GitHub release assets.
 
-From PowerShell, run:
+## Android app updates
+
+Open **Settings > Check for updates** or enable **Check for updates on startup**. The offer includes the Android release notes. Tap **Download and install**. If prompted, open Android Settings, enable **Allow from this source** for PocketAgent, and return. PocketAgent starts downloading after permission is granted. The dialog shows a percentage when the server supplies a size. **Cancel** stops the transfer. If anything fails, **Retry** starts a fresh attempt and **Open release** opens GitHub for manual recovery.
+
+`AndroidUpdater` selects the newest stable `android-v` release with the matching APK. It checks SHA-256 against the GitHub asset digest or the release's per-APK checksum, then checks the APK's package name and version. It gives Android's installer read access to the verified file through `UpdateApkProvider`. Android checks signing compatibility and asks for confirmation. The first upgrade to a build with this updater still uses the prior version's browser flow. The app needs internet access to GitHub during checks and downloads, including when paired to a local server.
+
+For the focused updater check, build with `scripts/Build-Android.ps1 -DebugOnly` and install the debug APK on an isolated emulator. Build a fixture APK with package `dev.pocketagent`, version name `9.0.0`, version code `90000`, and the debug signing key. For this check, the APK can contain only an Android manifest linked with `aapt2`. Push it to `/data/local/tmp/pocketagent-update-fixture.apk` and copy it into the app cache:
 
 ```powershell
-.\scripts\Preview-Android.ps1 -Open
+adb shell "cat /data/local/tmp/pocketagent-update-fixture.apk | run-as dev.pocketagent sh -c 'cat > cache/update-fixture.apk'"
+adb shell am instrument -w dev.pocketagent/.UpdateInstrumentation
 ```
 
-The script builds and installs the debug APK, starts the `PuzzleApp_Pixel6_API36`
-AVD when necessary, launches the preview activity, and saves a screenshot under
-`.local/previews/android/`. Pass `-Serial emulator-5554` to use a specific
-already-running emulator. The fixture is for visual review only; network,
-pairing, provider credentials, and conversation state are not used.
+The check serves fixtures in-process and exercises cancellation, checksum rejection, retry, and the real Android installer. It cancels at the confirmation screen and saves screenshots as `cache/update-*.png`. Run once with install permission unset to exercise the Settings round trip and repeat at a compact display size with long release notes.
 
 ## Verification commands and limits
 
-### Rust desktop MVP preview
-
-Rust desktop diagnostics are appended to `%LOCALAPPDATA%/PocketAgent-rust/desktop.log` (or the XDG data equivalent). Entries record lifecycle and failure categories without message bodies, tokens, or provider stderr.
-
-On startup and every ten minutes while the worker is running, the Rust local store applies the same seven-day idle archive rule as the server: unpinned conversations with no recent activity are moved to Archived; pinned conversations and recent activity are preserved. This is local metadata only and never deletes Codex history.
-
-Rust metadata writes use a temporary file plus a recoverable backup replacement, so repeated saves work on Windows even when the previous JSON file exists; a backup is read if a power loss leaves the main file missing.
-
-The Rust composer also accepts a delay in seconds for a scheduled prompt and shows persisted entries in a compact Scheduled messages panel with per-entry Cancel actions. Scheduled entries are persisted with their target conversation and dispatched through the normal Codex turn path after restart; canceling a pending entry is rechecked at the dispatch boundary so a sleeping timer cannot send it later. A failed dispatch is recorded in the local schedule state rather than silently retried.
-
-Before a Rust turn is dispatched, the provider rate-limit response is checked. If a known usage window is exhausted, the original prompt is persisted as a pending schedule until the reported reset (or a five-minute retry when no reset is reported); it is not sent into a known quota failure.
-
-The Rust rewrite now has a runnable native desktop shell. It defaults to local Codex mode: the repository defaults to saved local state, `POCKETAGENT_REPOSITORY`, or the launch directory, and Windows detects `%APPDATA%/npm/codex.ps1` when present. It connects to Codex on startup, persists settings, thread metadata, per-conversation working directories, and per-conversation model/reasoning values under the user data directory, lists the provider model catalog and sanitized rate-limit usage summary, lists saved threads, creates a new conversation (using an optional working-folder field or the saved repository by default), resumes a selected thread, sends prompts, keeps status beside the transcript composer, steers an active turn with its observed turn ID, rejects remote steering whose expected turn no longer matches the active turn or is omitted, keeps an active turn's model/reasoning policy fixed while steering, disables model/reasoning edits during active work, preserves the composer draft, renders headings, bullets, code blocks, command output, file changes, and local `imageView` results as Markdown-styled transcript blocks, resolves relative image paths against the selected conversation folder, accepts structured image URL/data fields, surfaces failed provider turns instead of treating them as successful, and presents supported Codex approval/user-input requests in the conversation view. Archiving an active conversation is rejected until the work is stopped or completed. The host UI exposes per-conversation grants, a device-wide **Revoke** action that invalidates the device token and removes its conversation access, and **Renew pairing** to replace an expired or consumed one-time code without restarting the app. The **Optional relay** panel starts/stops the authenticated relay and accepts an explicit bind address (it defaults to loopback). Its host/client identity and shared application-session key are persisted under `%LOCALAPPDATA%/PocketAgent-rust/relay.json`; the running panel displays that bundle for local provisioning, and the file must still be treated as secret. Local conversation use does not require the relay. The Rust desktop now starts an authenticated HTTP host on `127.0.0.1:8788` by default; set `POCKETAGENT_HOST_BIND` to an explicit non-loopback address when remote access is intended. Pairing state is persisted under `%LOCALAPPDATA%/PocketAgent-rust/devices.json`, bearer tokens are stored only as SHA-256 digests, and the host UI manages per-conversation device access. The Android-compatible routes cover pairing, session discovery, authorized conversation listing, directory browsing, per-folder conversation creation, send, archive/restore, pin, rename, history, images, and schedules; every remote action is forwarded to the same local Codex worker. The relay crate now has an encrypted host dispatch loop; native WPF/Android relay clients and multi-enrollment management remain open.
-
-The Rust desktop status row shows live elapsed work time and the duration of the last completed turn; host snapshots expose the corresponding active-start and completed-duration fields.
-
-The Rust desktop uses persistent top-level **Sessions**, **Devices**, and **Settings** pages. Its native layout follows the packaged desktop shell: a compact server/context header, right-aligned navigation and lifecycle indicator, title-only conversation tabs, adjacent conversation actions, a bounded transcript surface, status row, and composer/action panel. Sessions owns conversation selection and the transcript/composer; Devices owns pairing renewal, per-conversation grants, and device revocation; Settings owns Codex connection and relay configuration. Each page is scrollable so controls below the initial viewport remain reachable, and transcript rows size themselves to their Markdown content so blocks do not overlap.
-
-The relay panel now displays the persisted host/client enrollment bundle and shared application-session key while the relay is running. This is sufficient to provision one attached host/device pair locally; native Android/WPF relay clients and multi-enrollment management remain open.
-
-The Rust host binds loopback by default. Non-loopback HTTP is rejected unless `POCKETAGENT_HOST_ALLOW_INSECURE_REMOTE=1` is explicitly set; that development escape hatch has no TLS and must not be used on an untrusted network. Production remote access still requires the Rust relay application transport or a TLS host implementation. The host now also exposes provider status/models/usage, authenticated session logout/revocation, conversation creation and model/reasoning/interrupt controls, bounded conversation snapshots and cursor-paginated history through `/api/conversations/{id}` and `/api/conversations/{id}/history`, owner-authenticated non-hidden directory browsing through `/api/directories`, repository-scoped images through `/api/conversations/{id}/images?path=...`, and persisted schedules through `/api/scheduled` and `/api/conversations/{id}/scheduled`. During an active turn, an authenticated non-paginated conversation read can return the last complete snapshot immediately with the current `working` status and active turn ID; paginated history remains provider-backed. Relay application transport and replacement of the packaged WPF/ASP.NET desktop remain open.
-
-For a development remote-host connection, fill the **Connect this desktop through relay** fields in the Rust desktop's Optional relay panel, or set `POCKETAGENT_RELAY_HOST_URL`, `POCKETAGENT_RELAY_HOST_ID`, `POCKETAGENT_RELAY_HOST_TOKEN`, and `POCKETAGENT_RELAY_SESSION_KEY` (`<uuid>:<64 hex characters>`) before launching. The desktop opens an outbound authenticated relay-host connection and dispatches encrypted HTTP-like requests to the same local host router. The panel's **Disconnect outbound host** action closes that connection before another relay target is configured. The relay session key and transport token are secrets; the form does not persist them, and this enrollment remains a development hook rather than production provisioning. The Android client does not yet use the relay transport.
+Focused relay and solution checks:
 
 ```powershell
-cargo run --manifest-path rust/Cargo.toml -p pocketagent-desktop
-```
-
-To produce a portable preview directory and ZIP, run:
-
-```powershell
-.\scripts\Build-RustDesktop.ps1
-```
-
-The build first runs the Rust workspace test, warnings-as-errors clippy, and authenticated relay process-demo gates; a failure stops before packaging. It then runs `tests/rust-desktop-smoke.ps1` against the packaged executable before writing the ZIP. The output is under `artifacts/rust-desktop-preview/` with a ZIP beside it. To also build and install-test the per-user Rust Windows installer, run:
-
-```powershell
-.\scripts\Build-RustDesktop.ps1 -Installer
-```
-
-That command compiles `installer/PocketAgentRustDesktop.iss`, installs the resulting setup into an isolated temporary directory, launches the installed executable through the same UI smoke test, and uninstalls it. The Rust preview artifacts are separate from the current .NET/WPF release channel and are not publicly uploaded by this local build.
-
-Focused checks for this change:
-
-```powershell
-$env:POCKETAGENT_TEST_NODE = (Get-Command node.exe).Source
+dotnet build PocketAgent.slnx
+dotnet run --project tests/PocketAgent.RelayChecks
 dotnet run --project tests/PocketAgent.NetworkChecks -c Release
 dotnet run --project tests/PocketAgent.DesktopChecks -c Release
-$env:POCKETAGENT_TEST_SERVER_DLL = (Resolve-Path src/PocketAgent.Server/bin/Release/net10.0/PocketAgent.Server.dll).Path
-node --test tests/direct-internet.test.mjs
-.\tests\desktop-smoke.ps1
-cargo run --manifest-path rust/Cargo.toml -p pocketagent-relay --bin pocketagent-relay -- demo
+node --test tests/relay.test.mjs
 ```
 
-The Rust relay foundation is checked with `cargo test --manifest-path rust/Cargo.toml --workspace`; it covers protocol serialization, AES-GCM envelope round trips, tamper/wrong-key rejection, encrypted application request/response route binding, authenticated loopback WebSocket routing, native Rustls WSS routing, invalid-auth rejection, opaque payload preservation, outbound-host routing and device/session mismatch rejection. The `pocketagent-relay demo` command runs the same authenticated encrypted request/response flow as a real process-level smoke check. These checks do not yet prove production certificate enrollment or a real two-desktop application deployment.
+The relay checks verify encrypted routing, managed certificate trust, and Android pairing on an isolated emulator. Router reachability and a real Codex inference turn require separate acceptance tests.
 
-For a three-process routing probe, start the relay with explicit test identities and tokens, then run one host and one client in separate terminals:
+For image attachments, use `dotnet run --project tests/PocketAgent.DesktopChecks -- --conversation-ui` for Windows routed file-drop, preview, and layout checks and `node --test --test-name-pattern 'pasted images' tests/native.test.mjs` for provider routing against the fixture. Build the Android debug APK, set `POCKETAGENT_TEST_ANDROID` to an isolated emulator serial, and set `POCKETAGENT_TEST_ANDROID_IMAGE_PASTE=1` before running `node --test tests/android.test.mjs`. The Android check exercises native paste, plain text paste, preview removal, image-only send, and the composer with the keyboard open.
 
-```powershell
-cargo run --manifest-path rust/Cargo.toml -p pocketagent-relay --bin pocketagent-relay -- serve 127.0.0.1:8787 11111111-1111-1111-1111-111111111111 host-token 22222222-2222-2222-2222-222222222222 client-token
-cargo run --manifest-path rust/Cargo.toml -p pocketagent-relay --bin pocketagent-relay -- host ws://127.0.0.1:8787 11111111-1111-1111-1111-111111111111 host-token
-cargo run --manifest-path rust/Cargo.toml -p pocketagent-relay --bin pocketagent-relay -- client ws://127.0.0.1:8787 11111111-1111-1111-1111-111111111111 22222222-2222-2222-2222-222222222222 client-token
-```
+## Diagnostics
 
-The host probe echoes the client's opaque envelope and the client verifies the request ID and envelope. These commands use loopback `ws://`, in-memory authentication and a deliberately non-provider payload; they are development probes, not a production service or a replacement for device enrollment.
-
-To keep probe identities across restarts, create a local config once and start from it:
-
-```powershell
-cargo run --manifest-path rust/Cargo.toml -p pocketagent-relay --bin pocketagent-relay -- init-config .local/relay-config.json
-cargo run --manifest-path rust/Cargo.toml -p pocketagent-relay --bin pocketagent-relay -- serve-config 127.0.0.1:8787 .local/relay-config.json
-```
-
-The generated file contains bearer tokens and must stay local/ignored. This format is intentionally plain JSON for the MVP; it is not encrypted secret storage and must not be used for production deployment.
-
-NetworkChecks verifies ticket single use/rotation/expiry, same-key certificate renewal, real HTTPS enrollment and replay rejection, protected API access and certificate hot reload. DesktopChecks verifies effective colors, rendered surfaces, confirmation Yes/dismiss behavior and render limits; it generates a desktop QR fixture. PairingInstrumentation on an isolated Android emulator decodes both ZXing-generated and actual desktop-generated QR images, exercises manual-paste UI enrollment, encrypted pin restoration/server switching and real TLS. Wrong pins, wrong hostnames and expired certificates fail before HTTP delivery. The chat smoke regression seeds its isolated debug connection separately so steering/drafts/folder/model/archive checks remain independent of camera input. Debug instrumentation/HTTP exceptions do not ship in the signed APK.
-
-Build/lint/signature checks and focused native/protocol tests are distinguished from physical acceptance: scanning a real screen with the phone camera and connecting through the actual router/cellular route still require user verification. No public endpoint, router/Caddy configuration, live model turn or full test suite was used. Native title-bar attributes can fall back to Windows behavior; OS-owned folder pickers retain the OS theme. A prior theme claim was too broad: brush/render tests do not prove every OS theme state matches the user's display.
-
-For previews of the actual desktop server switch, run `dotnet run --project tests/PocketAgent.DesktopChecks -- --toggle-preview`. This captures OFF and ON from the real WPF template at twice normal resolution into `.local/previews/desktop/server-switch-off.png` and `server-switch-on.png`, plus full-window views with dummy conversations in `desktop-switch-off.png` and `desktop-switch-on.png`. The fixture changes only the displayed state and does not start a server. These visual captures do not verify real server start/stop failure recovery.
-
-The Rust 0.1.4 preview uses the same Codex executable discovery priority as the .NET desktop (latest stable VS Code extension native binary, then native PATH installation, then local npm fallback). Its Windows executable and provider child use GUI/no-console process flags. Session tabs scroll horizontally, every actionable control has an accessible icon and tooltip, active/primary controls use the filled-green treatment, machine/directory and usage occupy separate header lines, model/reasoning controls sit above the composer, and command/tool/file provider activity is omitted from the normal conversation transcript. Build and smoke verification must inspect the minimum and resized layouts for clipping or overlap.
+Desktop diagnostics are under `%LOCALAPPDATA%/PocketAgent/logs/desktop.log`; the embedded server writes `%LOCALAPPDATA%/PocketAgent/logs/server.log`. Logs record lifecycle, authentication outcomes, API failures, provider timing and access transitions. Desktop/server 0.3.25 adds the resolved Codex executable source/path, `CODEX_HOME` source/path/presence, API-key environment-variable source/presence, and a comparison-only credential fingerprint to the Codex startup entry. Diagnostic output is not a credential boundary: do not place tokens or other secrets in provider messages. Updater handoff failures are recorded in `%TEMP%/PocketAgent-update.log`.

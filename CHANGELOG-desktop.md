@@ -4,6 +4,234 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.53 - 2026-11-29
+
+- Dismiss the desktop image viewer by clicking back in the main window.
+
+## 0.3.52 - 2026-11-29
+
+- Choose Enter, Shift+Enter, or the Send button to submit desktop prompts.
+- Adjust conversation scroll sensitivity and use smoother wheel scrolling.
+- Group desktop Settings into Interface, Network, Codex, and Startup & Updates tabs.
+
+## 0.3.51 - 2026-11-29
+
+- Make GitHub Actions the expected release build path while retaining the local release scripts.
+
+## 0.3.50 - 2026-11-27
+
+- Retain installer artifacts for the three latest complete development builds.
+
+## 0.3.49 - 2026-11-27
+
+- Build a Windows installer on pushes to the development branch and make it available from the GitHub Actions run.
+
+## 0.3.48 - 2026-11-26
+
+- Move the composer caret to the first-line start or last-line end when Up or Down reaches the edge of a multiline draft.
+
+## 0.3.47 - 2026-11-24
+
+- Verify and update a saved upstream relay address while preserving the existing enrollment.
+
+## 0.3.46 - 2026-11-24
+
+- Drop a PNG or JPEG from File Explorer into the chat composer and preview it before sending.
+
+## 0.3.45 - 2026-11-24
+
+- Paste a screenshot or copied image into chat, preview or remove it, and send it with an optional caption.
+
+## 0.3.44 - 2026-11-24
+
+- Match the model and reasoning dropdowns to the desktop theme, including focus and selected-row styling.
+
+## 0.3.43 - 2026-11-24
+
+- Save new and reset Codex threads before their first message so they can reopen after a server restart.
+
+## 0.3.42 - 2026-11-23
+
+- Edit a conversation's model and reasoning in one dropdown dialog and show the effective choices in the conversation status.
+
+## 0.3.41 - 2026-11-22
+
+- Add a confirmed **Reset conversation** action that starts a clean Codex thread with the current conversation settings and archives the previous transcript.
+
+## 0.3.40 - 2026-11-22
+
+- Preserve the saved conversation and window placement when automatic startup saves desktop configuration.
+- Restore the most recently active conversation when the saved selection is unavailable.
+
+## 0.3.39 - 2026-11-21
+
+- Explicitly open the Sessions page during configured desktop startup and record session-restore diagnostics.
+- Remember and restore the desktop window position, size, and maximized state when the saved bounds remain visible.
+
+## 0.3.38 - 2026-11-21
+
+- Restore the last selected conversation when the desktop starts and the conversation is still available.
+
+## 0.3.37 - 2026-11-21
+
+- Offer desktop updates found at startup once conversations are idle, with Install update and Later choices.
+
+## 0.3.36 - 2026-11-21
+
+- Show the selected reasoning label in the desktop model picker.
+
+## 0.3.35 - 2026-11-21
+
+- Load the updated Codex executable on startup and offer an idle-only restart when a newer extension is available.
+- Show desktop navigation only in the header.
+
+## 0.3.34 - 2026-11-21
+
+- Show immediate progress for PocketAgent and VS Code Codex update checks, including when VS Code is installing an extension update.
+
+## 0.3.33 - 2026-11-21
+
+- Fix the VS Code Codex Marketplace lookup and report empty responses in Settings and the desktop log.
+- Show download, installation, and restart progress for automatic desktop updates.
+
+## 0.3.32 - 2026-11-21
+
+- Show desktop update download progress and keep a separate installer window visible until the updated app confirms startup.
+
+## 0.3.31 - 2026-11-21
+
+- Clean up the disposable installer test through Inno Setup's uninstaller so test paths cannot become the next installer default.
+
+## 0.3.30 - 2026-11-21
+
+- Distribute the desktop installer as the only desktop package and have the automatic updater run it silently with checksum verification.
+
+## 0.3.29 - 2026-11-21
+
+- Add optional startup and manual updates for the installed VS Code Codex extension, with idle-session protection and explicit-executable opt-out handling.
+
+## 0.3.28 - 2026-11-21
+
+- Use one authoritative listener/public/router port for direct internet setup instead of assuming router port translation.
+
+## 0.3.27 - 2026-11-21
+
+- Expand desktop network diagnostics with local listener reachability and exact selected-port Windows Firewall status.
+
+## 0.3.26 - 2026-11-21
+
+- Verify that an existing Windows Firewall rule actually matches the selected inbound TCP port before skipping setup.
+
+## 0.3.25 - 2026-11-20
+
+- Add credential, `CODEX_HOME`, and resolved Codex executable diagnostics without logging API-key values.
+
+## 0.3.24 - 2026-11-20
+
+- Update desktop/server diagnostic event formatting for the current build.
+
+## 0.3.23 - 2026-11-20
+
+- Preserve sanitized Codex stderr diagnostics, including provider status and request/project context, without logging credentials.
+
+## 0.3.22 - 2026-11-20
+
+- Restore the plain transcript background for selectable user messages while retaining native copy support.
+
+## 0.3.21 - 2026-11-20
+
+- Add protected in-app Codex Platform API-key replacement and credential-source diagnostics.
+- Separate read-only provider checks from explicit inference verification, with actionable project-access guidance.
+- Stop recurring usage-limit polling when the provider only supports ChatGPT authentication.
+
+## 0.3.20 - 2026-11-20
+
+- Select and copy transcript messages, formatted agent replies, expanded activity output, and conversation errors.
+
+## 0.3.19 - 2026-11-20
+
+- Generate an Android relay pairing QR on the connected Codex desktop and scope each phone's relay credential to that desktop.
+
+## 0.3.18 - 2026-11-20
+
+- Start relay clients on loopback without an inbound firewall prompt, including desktops with saved LAN or direct internet settings.
+
+## 0.3.17 - 2026-11-20
+
+- Show relay setup for the selected mode, explain the server-off requirement, and add clear enrollment, replacement, and unenrollment actions.
+- Match the conversation activity chevron to the desktop theme.
+
+## 0.3.16 - 2026-11-20
+
+- Add Jump to latest, keep the Stop icon fully visible, and match Android's model and reasoning status.
+- Put rename, pinning, and device access together under Edit conversation.
+- Group routine agent activity, render Markdown replies, and show image thumbnails with a full-size viewer.
+
+## 0.3.15 - 2026-11-20
+
+- Enable the relay node, copy enrollment and client setup, connect upstream, and issue a device pairing ticket from desktop Settings.
+- Validate pinned WebSocket connections and dispatch relayed requests to the remote desktop's authenticated API.
+- Keep desktop navigation visible at the minimum window size with Large appearance scaling.
+
+## 0.3.14 - 2026-11-20
+
+- Port the encrypted relay transport, enrollment payloads and outbound remote-host connection into the maintained .NET server.
+- Add a two-server loopback relay verification project covering sequential encrypted requests.
+- Remove the retired Rust desktop/relay workspace and packaging tooling.
+
+### .NET relay prototype
+
+- Port the encrypted relay transport, enrollment payloads and outbound remote-host connection into the maintained .NET server.
+- Add a two-server loopback relay verification project covering sequential encrypted requests.
+- Retire the Rust desktop/relay preview and its build artifacts.
+
+### Rust desktop preview 0.1.23
+
+- Keep loaded conversation transcripts in the visible end of the Slint scroll view instead of positioning them above the viewport.
+- Prefer embedded paginated turns returned by Codex, with focused compatibility fallbacks for paginated item responses.
+
+### Rust desktop preview 0.1.22
+
+- Fall back to `thread/items/list` when paginated Codex history returns turns without renderable items, so active or externally-owned sessions still show their user and assistant messages.
+
+### Rust desktop preview 0.1.21
+
+- Put the Codex wrapper and all provider descendants in a Windows kill-on-close job so crashed or closed Rust clients do not leave an orphaned app-server holding a thread writer lease.
+
+### Rust desktop preview 0.1.20
+
+- Give the branding column enough width to show the complete PocketAgent version at the supported minimum window size.
+- Accept both legacy `agentMessage` and current Responses API `message` content when rendering Codex replies, including completed turns and history reads.
+
+### Rust desktop preview 0.1.19
+
+- Follow the Codex model catalog cursor so every available non-hidden model is shown, matching the .NET host.
+- Render completed agent-message items and legacy turn histories so provider replies remain visible when Codex sends a completed item without a delta event.
+- Make the canonical Rust build run the provider-backed Sessions workflow smoke, including create, send, reply, steer, stop, scheduling, pin, and rename checks.
+
+### Rust desktop preview 0.1.18
+
+- Make the Rust release script stop the exact running test executable before rebuilding the canonical release output instead of creating alternate build directories.
+- Show the running Rust desktop version beside the PocketAgent branding so test builds can be identified in the UI.
+
+### Rust desktop preview 0.1.17
+
+- Return the updated conversation snapshot from model and reasoning changes so Android clients do not receive an empty response while rendering the selection.
+
+### Rust desktop preview 0.1.16
+
+- Preserve model consent: an unset conversation model now omits the model override and uses Codex's configured default. The provider catalog's `isDefault` value is informational and is never silently persisted or sent as a per-conversation selection.
+
+### Rust desktop preview 0.1.15
+
+- Keep an explicitly granted conversation visible to Android while the desktop worker refreshes its local conversation snapshot, then replace the temporary entry with the saved metadata on the next sync.
+- Sync the host conversation list immediately after Codex connects and log device-access changes plus authenticated conversation-list counts to the Rust diagnostic log.
+
+### Rust desktop preview 0.1.14
+
+- Match Android's structured usage, model, and local-folder API contracts.
+- Read mirrored conversation history without taking Codex's writer lease and preserve user, agent, and activity roles.
+
 ### Rust desktop preview 0.1.4
 
 - Match the .NET Codex executable discovery order and launch the Windows desktop/provider processes without console windows.

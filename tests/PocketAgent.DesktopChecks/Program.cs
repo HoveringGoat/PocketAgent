@@ -23,6 +23,48 @@ internal static class Program
         SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
         try
         {
+            if (Environment.GetCommandLineArgs().Contains("--reasoning-picker", StringComparer.OrdinalIgnoreCase))
+            {
+                ReasoningPickerChecks.Run();
+                return 0;
+            }
+            if (Environment.GetCommandLineArgs().Contains("--session-restore", StringComparer.OrdinalIgnoreCase))
+            {
+                SessionRestoreChecks.Run();
+                return 0;
+            }
+            if (Environment.GetCommandLineArgs().Contains("--conversation-reset", StringComparer.OrdinalIgnoreCase))
+            {
+                ConversationResetChecks.Run(root);
+                return 0;
+            }
+            if (Environment.GetCommandLineArgs().Contains("--update-status", StringComparer.OrdinalIgnoreCase))
+            {
+                UpdateStatusChecks.Run();
+                return 0;
+            }
+            if (Environment.GetCommandLineArgs().Contains("--codex-update", StringComparer.OrdinalIgnoreCase))
+            {
+                CodexUpdateChecks.Run();
+                return 0;
+            }
+            if (Environment.GetCommandLineArgs().Contains("--codex-update-live", StringComparer.OrdinalIgnoreCase))
+            {
+                var update = Task.Run(() => CodexExtensionUpdateService.CheckAsync(new HostSettings(), install: false)).GetAwaiter().GetResult();
+                Console.WriteLine(update.Message);
+                Console.WriteLine($"Installed version: {update.InstalledVersion}; Marketplace version: {update.LatestVersion}");
+                return update.LatestVersion is null || update.Updated ? 1 : 0;
+            }
+            if (Environment.GetCommandLineArgs().Contains("--update-ui", StringComparer.OrdinalIgnoreCase))
+            {
+                UpdateUiChecks.Run();
+                return 0;
+            }
+            if (Environment.GetCommandLineArgs().Contains("--relay-setup", StringComparer.OrdinalIgnoreCase))
+            {
+                RelaySetupChecks.Run(root);
+                return 0;
+            }
             DesktopDiagnostics.Log("desktop-check startup marker token=should-not-appear");
             DesktopDiagnostics.LogException("desktop-check", new InvalidOperationException("diagnostic exception marker"));
             var diagnosticsLog = DesktopDiagnostics.LogPath;
@@ -36,16 +78,25 @@ internal static class Program
             var parseArguments = new object?[] { "desktop-v0.3.2", null };
             if (!(bool)parser.Invoke(null, parseArguments)! || ((Version)parseArguments[1]!).ToString(3) != "0.3.2")
                 throw new InvalidOperationException("The desktop updater must parse its platform release tag.");
+            if (!CodexExtensionUpdateService.IsNewer(new Version(1, 2, 3), new Version(1, 2, 4)) ||
+                CodexExtensionUpdateService.IsNewer(new Version(1, 2, 4), new Version(1, 2, 4)) ||
+                CodexExtensionUpdateService.IsNewer(new Version(1, 2, 5), new Version(1, 2, 4)))
+                throw new InvalidOperationException("Codex extension updates must only run for a newer marketplace version.");
             var window = new MainWindow();
             var settings = (DesktopSettings)typeof(MainWindow).GetField("settings", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
             settings.StartServerOnLaunch = false;
             settings.CheckUpdatesOnStartup = false;
+            var secretSettings = new HostSettings { CodexApiKey = "fixture-secret-that-must-not-be-serialized" };
+            if (JsonSerializer.Serialize(secretSettings).Contains("fixture-secret-that-must-not-be-serialized", StringComparison.Ordinal))
+                throw new InvalidOperationException("Codex API keys must not be serialized with host settings.");
+            if (Environment.GetCommandLineArgs().Contains("--conversation-ui", StringComparer.OrdinalIgnoreCase))
+            {
+                ConversationUiChecks.Run(window, root);
+                return 0;
+            }
             if (window.FindName("StartButton") is not null || window.FindName("StopButton") is not null || window.FindName("Menu") is not null)
                 throw new InvalidOperationException("Desktop navigation must use top-level destinations and one server switch.");
-            if (window.FindName("PinButton") is null)
-                throw new InvalidOperationException("Desktop conversation actions must include pin/unpin.");
-            if (window.FindResource("ModelOptionTemplate") is not DataTemplate)
-                throw new InvalidOperationException("The model picker must render human-readable names with a technical ID template.");
+
             var reasoningLabel = typeof(MainWindow).GetMethod("ReasoningLabel", BindingFlags.NonPublic | BindingFlags.Static)!;
             if (!Equals(reasoningLabel.Invoke(null, ["xhigh"]), "Extra high"))
                 throw new InvalidOperationException("Reasoning choices must use readable labels.");
@@ -55,7 +106,9 @@ internal static class Program
                 return RunInteractivePinPreview(window, root);
             if (Environment.GetCommandLineArgs().Contains("--access-preview", StringComparer.OrdinalIgnoreCase))
                 return RunAccessPreview(window, root);
-            foreach (var name in new[] { "RenameButton", "ModelButton", "PinButton", "ArchiveButton", "ArchivedButton" })
+            RelaySetupChecks.Run(root);
+            ConversationUiChecks.Run(new MainWindow(), root);
+            foreach (var name in new[] { "EditConversationButton", "ModelButton", "ArchiveButton", "ResetConversationButton", "ArchivedButton" })
                 if (((Button)window.FindName(name)!).ContentTemplate is null)
                     throw new InvalidOperationException($"Desktop conversation action {name} must use a vector icon template.");
             var serverToggle = (System.Windows.Controls.Primitives.ToggleButton)window.FindName("ServerToggle")!;
@@ -78,6 +131,9 @@ internal static class Program
             var firewallRule = WindowsFirewall.AddRuleArguments(5147);
             if (WindowsFirewall.RuleName(5147) != "PocketAgent inbound TCP 5147" || !firewallRule.Contains("localport=5147") || firewallRule.Contains(Environment.ProcessPath ?? ""))
                 throw new InvalidOperationException("Firewall setup must use a stable port rule rather than the versioned executable path.");
+            var firewallOutput = "Rule Name:                            PocketAgent inbound TCP 5147\nEnabled:                               Yes\nDirection:                             In\nProtocol:                              TCP\nLocalPort:                             5147\nAction:                                Allow\n";
+            if (!WindowsFirewall.IsMatchingRuleOutput(5147, firewallOutput) || WindowsFirewall.IsMatchingRuleOutput(59991, firewallOutput))
+                throw new InvalidOperationException("Firewall detection must verify the selected port in the existing rule.");
             var fixtureDirectory = Path.Combine(root, ".local", "qr-fixture"); Directory.CreateDirectory(fixtureDirectory);
             var fixturePayload = "pocketagent://pair?v=1&origin=https%3A%2F%2F127.0.0.1%3A5147&spki=" + new string('A', 64) + "&ticket=" + new string('B', 64);
             using (var data = QRCoder.QRCodeGenerator.GenerateQrCode(fixturePayload, QRCoder.QRCodeGenerator.ECCLevel.M))
@@ -128,19 +184,19 @@ internal static class Program
             sessions.DisplayMemberPath = "";
             foreach (var title in new[] { "Release planning", "Image review", "Network setup", "Updater tests", "Documentation" }) sessions.Items.Add(title);
             sessions.SelectedIndex = 0;
-            ((TextBlock)window.FindName("ServerNameDisplay")).Text = "WORK-PC";
-            ((TextBlock)window.FindName("ConversationLocation")).Text = "C:\\Github\\PocketAgent";
+            ((Run)window.FindName("ServerNameDisplay")).Text = "WORK-PC";
+            ((Run)window.FindName("ConversationLocation")).Text = "C:\\Github\\PocketAgent";
             ((TextBlock)window.FindName("UsageDisplay")).Text = "5hr: 63% · weekly: 8%";
             var now = DateTimeOffset.Now;
             var snapshot = new ConversationSnapshot("readability", "Readability", "completed", null,
                 [new("user", "userMessage", "User sample", "", "completed", now), new("agent", "agentMessage", "Assistant sample", "", "completed", now), new("tool", "commandExecution", "", "Tool sample", "completed", now)],
                 [new("approval", "item/commandExecution/requestApproval", JsonSerializer.SerializeToElement(new { reason = "Approval reason" }), ["decline"], true)],
-                "Error sample", "PocketAgent", root, "fixture", "inherit", null, null, null, null, null, false);
+                "Error sample", "PocketAgent", root, "fixture-host", "inherit", null, null, null, null, "fixture-model", false);
             typeof(MainWindow).GetField("conversation", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, snapshot);
             window.Show();
-            var accessButton = (Button)window.FindName("AccessButton")!;
-            if (System.Windows.Automation.AutomationProperties.GetName(accessButton) != "Manage conversation access" || !Equals(accessButton.Content, "Access"))
-                throw new InvalidOperationException("The selected conversation action group must expose a direct access action.");
+            var editButton = (Button)window.FindName("EditConversationButton")!;
+            if (System.Windows.Automation.AutomationProperties.GetName(editButton) != "Edit conversation")
+                throw new InvalidOperationException("The selected conversation must expose its edit action.");
             var initialMeta = (TextBlock)window.FindName("ConversationMeta")!;
             if (string.IsNullOrWhiteSpace(initialMeta.Text))
                 throw new InvalidOperationException("The conversation status bar must identify the idle/no-selection state.");
@@ -151,7 +207,7 @@ internal static class Program
             var imageItem = new DisplayItem("image-item", "agentMessage", "Image output", "", "completed", now, null, [new DisplayImage("image", imageSource, "fixture image", "image/png")]);
             typeof(MainWindow).GetMethod("RenderTranscript", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window, [snapshot with { Items = [imageItem] }]);
             window.UpdateLayout();
-            var imageButton = Descendants(transcript).OfType<Button>().Single(button => button.Content?.ToString()?.StartsWith("View image:", StringComparison.Ordinal) == true);
+            var imageButton = Descendants(transcript).OfType<Button>().Single(button => System.Windows.Automation.AutomationProperties.GetName(button) == "Open image: fixture image");
             var closeImageTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
             closeImageTimer.Tick += (_, _) =>
             {
@@ -171,7 +227,7 @@ internal static class Program
                 throw new InvalidOperationException($"Desktop image viewing did not complete. Status={showImageTask.Status}");
             if (showImageTask.IsFaulted)
                 throw new InvalidOperationException($"Desktop image viewing faulted: {showImageTask.Exception}");
-            if (!Equals(imageButton.Content, "Viewed image: fixture image"))
+            if (imageButton.Tag is not TextBlock { Text: "Viewed image: fixture image" })
                 throw new InvalidOperationException($"Desktop image viewing must open a decoded image dialog and retain viewed state. Content={imageButton.Content}; error={(window.FindName("ErrorDisplay") as TextBlock)?.Text}");
             typeof(MainWindow).GetMethod("RenderTranscript", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window, [snapshot]);
             window.UpdateLayout();
@@ -181,14 +237,17 @@ internal static class Program
             var idleMetaHeight = metaSurface.ActualHeight;
             var formatConversationMeta = typeof(MainWindow).GetMethod("FormatConversationMeta", BindingFlags.NonPublic | BindingFlags.Instance)!;
             var conversationMeta = (string)formatConversationMeta.Invoke(window, [snapshot])!;
-            if (!conversationMeta.Contains("completed", StringComparison.Ordinal) || conversationMeta.Contains("model", StringComparison.OrdinalIgnoreCase) || conversationMeta.Contains("reasoning", StringComparison.OrdinalIgnoreCase) || conversationMeta.Contains("selected", StringComparison.OrdinalIgnoreCase) || conversationMeta.Contains("provider policy", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("The conversation context must stay to status and elapsed work only.");
+            if (conversationMeta != "completed - fixture-model Unavailable" ||
+                !Equals(formatConversationMeta.Invoke(window, [snapshot with { Model = "gpt-6-astra", ReasoningEffort = "high" }]), "completed - gpt-6-astra High"))
+                throw new InvalidOperationException("The conversation context must show status, model and reasoning like Android.");
             var sendButton = (Button)window.FindName("SendButton")!;
             if (!Equals(sendButton.Content, "Send"))
                 throw new InvalidOperationException("The send action label must remain Send.");
             var interruptButton = (Button)window.FindName("InterruptButton")!;
             if (interruptButton.ContentTemplate is null || interruptButton.Visibility != Visibility.Hidden)
                 throw new InvalidOperationException("The interruption action must use a hidden-when-idle vector icon.");
+            if (interruptButton.Height > 26 || interruptButton.Margin.Top != 0 || interruptButton.Margin.Bottom != 0)
+                throw new InvalidOperationException("The Stop action must fit inside the fixed-height conversation context bar without clipping.");
             interruptButton.Visibility = Visibility.Visible; window.UpdateLayout();
             var runningMetaHeight = metaSurface.ActualHeight;
             interruptButton.Visibility = Visibility.Hidden;
@@ -206,11 +265,24 @@ internal static class Program
             window.UpdateLayout();
             if (Environment.GetCommandLineArgs().Contains("--toggle-preview"))
                 CaptureSwitch(serverToggle, root, "on");
+            var activity = transcript.Children.OfType<Expander>().Single();
+            if (activity.IsExpanded) throw new InvalidOperationException("Activity groups must start collapsed.");
+            activity.IsExpanded = true;
+            window.UpdateLayout();
             var texts = Descendants(transcript).OfType<TextBlock>().ToArray();
-            foreach (var sample in new[] { "User sample", "Assistant sample", "Approval reason", "Your input is needed" })
+            foreach (var sample in new[] { "Approval reason", "Your input is needed" })
                 ColorIs(texts.Single(text => text.Text == sample).Foreground, "#C1DAA6", sample);
+            var transcriptText = Descendants(transcript).OfType<TextBox>().ToArray();
+            ColorIs(transcriptText.Single(text => text.Text == "User sample" && text.IsReadOnly).Foreground, "#C1DAA6", "User sample");
+            var agentOutput = Descendants(transcript).OfType<RichTextBox>().Single(text =>
+                new TextRange(text.Document.ContentStart, text.Document.ContentEnd).Text.Trim() == "Assistant sample" && text.IsReadOnly);
+            ColorIs(agentOutput.Foreground, "#C1DAA6", "Assistant sample");
             ColorIs(texts.First(text => text.Text.Contains("Tool sample", StringComparison.Ordinal)).Foreground, "#C1DAA6", "Tool output");
-            ColorIs(texts.Single(text => text.Text == "Error sample").Foreground, "#FA8072", "Error text");
+            var errorOutput = transcriptText.Single(text => text.Text == "Error sample" && text.IsReadOnly);
+            ColorIs(errorOutput.Foreground, "#FA8072", "Error text");
+            errorOutput.SelectAll();
+            if (!System.Windows.Input.ApplicationCommands.Copy.CanExecute(null, errorOutput))
+                throw new InvalidOperationException("Conversation errors must support native copy.");
             ColorIs(texts.Single(text => text.FontSize == 11).Foreground, "#8FBC8F", "Timestamp");
             ColorIs(Descendants(transcript).OfType<Button>().Single(button => Equals(button.Content, "Deny")).Foreground, "#C1DAA6", "Button text");
             var workCard = Descendants(transcript).OfType<Button>().First(button => button.Content?.ToString()?.Contains("commandExecution", StringComparison.Ordinal) == true);
@@ -247,7 +319,8 @@ internal static class Program
                 .ToArray();
             var largeSnapshot = snapshot with { Items = largeItems, Requests = [], Error = null };
             typeof(MainWindow).GetMethod("RenderTranscript", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window, [largeSnapshot]);
-            var renderedLarge = Descendants(transcript).OfType<TextBlock>().Count(text => text.Text.Contains(new string('x', 1_000), StringComparison.Ordinal));
+            var renderedLarge = Descendants(transcript).OfType<RichTextBox>().Count(text =>
+                new TextRange(text.Document.ContentStart, text.Document.ContentEnd).Text.Contains(new string('x', 1_000), StringComparison.Ordinal));
             if (renderedLarge > 300) throw new InvalidOperationException($"Large transcript rendered {renderedLarge} full items instead of staying within the desktop rendering budget.");
             Console.WriteLine("PASS readable native screens/dropdown, dark scrollbar tracks and rendered surfaces, themed confirmation Yes/dismiss, removed legacy controls and bounded transcript.");
             return 0;
@@ -284,13 +357,13 @@ internal static class Program
     {
         var now = DateTimeOffset.Now;
         var snapshot = new ConversationSnapshot("interactive-pin", "Pin icon preview", "completed", null,
-            [new DisplayItem("pin-preview", "agentMessage", "The pin button is shown in the conversation action row.", "", "completed", now)],
+            [new DisplayItem("pin-preview", "agentMessage", "Pinning is available under Edit conversation.", "", "completed", now)],
             [], null, "PocketAgent", root, Environment.MachineName, "fixture", "inherit", null, null, null, null, false);
         typeof(MainWindow).GetField("conversation", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, snapshot);
         ((Grid)window.FindName("ConversationPanel")!).IsEnabled = true;
         ((StackPanel)window.FindName("ConversationActions")!).IsEnabled = true;
-        ((TextBlock)window.FindName("ServerNameDisplay")!).Text = Environment.MachineName;
-        ((TextBlock)window.FindName("ConversationLocation")!).Text = root;
+        ((Run)window.FindName("ServerNameDisplay")!).Text = Environment.MachineName;
+        ((Run)window.FindName("ConversationLocation")!).Text = root;
         ((TextBlock)window.FindName("UsageDisplay")!).Text = "Preview";
         ((TabControl)window.FindName("Navigation")!).SelectedIndex = 0;
         window.Show();
@@ -298,7 +371,7 @@ internal static class Program
         window.UpdateLayout();
         CaptureWindow(window, Path.Combine(root, ".local", "previews", "desktop", "pin-preview.png"));
         window.Activate();
-        Console.WriteLine("Interactive pin preview is open. Inspect the pushpin icon in the action row; close the window when finished.");
+        Console.WriteLine("Interactive conversation preview is open. Close the window when finished.");
         System.Windows.Threading.Dispatcher.Run();
         return 0;
     }
@@ -308,8 +381,8 @@ internal static class Program
         ((TabControl)window.FindName("Navigation")!).SelectedIndex = 0;
         ((Grid)window.FindName("ConversationPanel")!).IsEnabled = true;
         ((StackPanel)window.FindName("ConversationActions")!).IsEnabled = true;
-        ((TextBlock)window.FindName("ServerNameDisplay")!).Text = "WORK-PC";
-        ((TextBlock)window.FindName("ConversationLocation")!).Text = "C:\\Github\\PocketAgent";
+        ((Run)window.FindName("ServerNameDisplay")!).Text = "WORK-PC";
+        ((Run)window.FindName("ConversationLocation")!).Text = "C:\\Github\\PocketAgent";
         ((TextBlock)window.FindName("UsageDisplay")!).Text = "5hr: 63%  •  weekly: 8%";
         ((TextBlock)window.FindName("ConversationMeta")!).Text = "Idle  •  Select a conversation";
         var sessions = (ListBox)window.FindName("SessionList")!;

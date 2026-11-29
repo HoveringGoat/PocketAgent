@@ -123,6 +123,30 @@ verify that the remote tag points at the release commit. `Target All` remains
 available for local builds, but publishing it is rejected. Keep both GitHub
 release URLs in the handoff notes.
 
+## 7. Use GitHub Actions as the expected release host
+
+The repository keeps the local scripts as the implementation and fallback, but
+the normal release path is `.github/workflows/release.yml`. The workflow is
+manually dispatched for one platform and one version from `main` or `dev`; it
+does not create a release commit or push source changes. The selected source
+branch must already contain the requested version and matching changelog entry.
+
+The desktop job uses the hosted Windows runner and the automatic
+`GITHUB_TOKEN` with `contents: write` only for the GitHub release operation. The
+Android job uses the same runner, invokes `Release.ps1 -CiSigning`, and is
+attached to the protected `release` environment. Required environment approval
+is the boundary between an ordinary build and access to the long-lived Android
+signing identity. CI restores the base64-encoded keystore into the runner's
+temporary directory, passes the password through an environment variable to
+`apksigner`, and removes the temporary directory in the signing script's
+`finally` block.
+
+The `release` environment should contain only the Android signing values and
+should require a trusted reviewer. Do not expose those secrets to pull-request
+jobs, use a personal access token for publishing, or place the keystore in the
+repository. The local DPAPI signing path remains available for offline builds;
+it is not used by the hosted runner.
+
 ## Minimal implementation checklist
 
 - [ ] One authoritative version source per platform

@@ -35,8 +35,8 @@ public static class ServerDiagnostics
                 if (logPath is null) Initialize();
                 var suffix = exception is null
                     ? ""
-                    : $" exception={exception.GetType().Name} detail={Limit(Sanitize(exception.Message), 1200)}";
-                WriteCore($"{level.ToString().ToUpperInvariant()} category={Sanitize(category)} {Sanitize(message)}{suffix}");
+                    : $" exception={exception.GetType().Name} detail={Limit(exception.Message, 1200)}";
+                WriteCore($"{level.ToString().ToUpperInvariant()} category={category} {message}{suffix}");
             }
         }
         catch
@@ -73,11 +73,6 @@ public static class ServerDiagnostics
         RotateIfNeeded();
         File.AppendAllText(logPath, $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}", Encoding.UTF8);
     }
-
-    private static string Sanitize(string value) => Regex.Replace(
-        Limit(value.Replace('\r', ' ').Replace('\n', ' '), 4000),
-        @"(?i)(authorization|token|password|secret|api[-_]?key)\s*([=:])\s*([^\s&,;]+)",
-        "$1$2<redacted>");
 
     private static string Limit(string value, int length) => value.Length <= length ? value : value[..length] + "...";
 }

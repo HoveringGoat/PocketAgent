@@ -59,6 +59,20 @@ public static class RelayHost
         builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<ScheduledMessages>());
         builder.Services.AddHostedService<ConversationMaintenance>();
         builder.Services.AddHostedService<HeartbeatService>();
+        builder.Services.AddSingleton<RelayRemoteHostService>();
+        builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<RelayRemoteHostService>());
+        builder.Services.AddSingleton<RelayNode>();
+        builder.Services.AddSingleton<RelayAuthRegistry>();
+        builder.Services.AddSingleton<RelayGateway>();
+        if (settings.Relay.Enabled)
+        {
+            if (!Guid.TryParse(settings.Relay.HostId, out var relayHostId) || string.IsNullOrWhiteSpace(settings.Relay.HostToken))
+                throw new InvalidOperationException("Relay.HostId and Relay.HostToken are required when relay mode is enabled.");
+            builder.Services.AddSingleton(new RelayIdentity(relayHostId, settings.Relay.HostToken,
+                Guid.TryParse(settings.Relay.ClientId, out var relayClientId) && !string.IsNullOrWhiteSpace(settings.Relay.ClientToken)
+                    ? new RelayClientIdentity(relayClientId, settings.Relay.ClientToken)
+                    : null));
+        }
         builder.Services.AddSignalR(options => options.MaximumReceiveMessageSize = 16 * 1024);
         builder.Services.AddAuthentication(DeviceAuthentication.SchemeName)
             .AddScheme<AuthenticationSchemeOptions, DeviceAuthentication>(DeviceAuthentication.SchemeName, _ => { });
@@ -72,6 +86,7 @@ public static class RelayHost
         });
 
         var app = builder.Build();
+        app.UseWebSockets();
         app.Use(async (context, next) =>
         {
             context.Response.Headers.XContentTypeOptions = "nosniff";
@@ -168,9 +183,11 @@ public static class RelayHost
 
         var api = app.MapGroup("/api").RequireAuthorization();
         api.MapGet("/provider/status", (ProviderDiagnostics diagnostics) => diagnostics.Check());
+        api.MapPost("/provider/verify", async (ProviderDiagnostics diagnostics) => Results.Ok(await diagnostics.VerifyInference()));
         api.MapGet("/models", (ProviderDiagnostics diagnostics) => diagnostics.Models());
         api.MapGet("/directories", (string? path, WorkspaceDirectories directories) => directories.Browse(path));
         api.MapGet("/usage", (ProviderUsage usage) => usage.Check());
+        api.MapPost("/usage/retry", (ProviderUsage usage) => usage.Check(true));
         api.MapGet("/scheduled", (HttpContext context, LocalStore store) => store.Scheduled(deviceId: context.User.FindFirstValue(ClaimTypes.NameIdentifier)));
         api.MapGet("/conversations/{id}/scheduled", (string id, HttpContext context, LocalStore store, Conversations conversations) =>
         {
@@ -199,8 +216,10 @@ public static class RelayHost
         });
         api.MapGet("/conversations", (bool? archived, HttpContext context, Conversations conversations) => conversations.List(archived ?? false, context.User.FindFirstValue(ClaimTypes.NameIdentifier)));
         api.MapPost("/conversations", async (CreateInput input, HttpContext context, Conversations conversations) => Results.Ok(await conversations.Create(input.Title ?? "", input.WorkingDirectory, input.Model, input.ReasoningEffort, context.User.FindFirstValue(ClaimTypes.NameIdentifier))));
+        api.MapPost("/conversations/{id}/reset", async (string id, HttpContext context, Conversations conversations) => Results.Ok(await conversations.Reset(id, context.User.FindFirstValue(ClaimTypes.NameIdentifier))));
         api.MapPost("/conversations/{id}/rename", (string id, CreateInput input, HttpContext context, Conversations conversations) => conversations.Rename(id, input.Title ?? "", context.User.FindFirstValue(ClaimTypes.NameIdentifier)));
         api.MapPost("/conversations/{id}/model", (string id, ModelInput input, HttpContext context, Conversations conversations) => conversations.SetModel(id, input.Model ?? "", context.User.FindFirstValue(ClaimTypes.NameIdentifier)));
+        api.MapPost("/conversations/{id}/model-selection", (string id, ModelSelectionInput input, HttpContext context, Conversations conversations) => conversations.SetModelSelection(id, input.Model ?? "", input.Effort, context.User.FindFirstValue(ClaimTypes.NameIdentifier)));
         api.MapPost("/conversations/{id}/reasoning", (string id, ReasoningInput input, HttpContext context, Conversations conversations) => conversations.SetReasoning(id, input.Effort, context.User.FindFirstValue(ClaimTypes.NameIdentifier)));
         api.MapPost("/conversations/{id}/pin", (string id, PinInput input, HttpContext context, Conversations conversations) => conversations.SetPinned(id, input.Pinned, context.User.FindFirstValue(ClaimTypes.NameIdentifier)));
         api.MapPost("/conversations/{id}/archive", (string id, HttpContext context, Conversations conversations) => conversations.Archive(id, true, context.User.FindFirstValue(ClaimTypes.NameIdentifier)));
@@ -208,9 +227,9 @@ public static class RelayHost
         api.MapGet("/conversations/{id}", (string id, HttpContext context, Conversations conversations) => conversations.Get(id, context.User.FindFirstValue(ClaimTypes.NameIdentifier)));
         api.MapPost("/conversations/{id}/messages", async (string id, MessageInput input, ScheduledMessages messages, HttpContext context) =>
         {
-            var receipt = await messages.Send(id, input.Text ?? "", input.ExpectedTurnId, context.User.FindFirstValue(ClaimTypes.NameIdentifier), input.ClientMessageId);
+            var receipt = await messages.Send(id, input.Text ?? "", input.ExpectedTurnId, context.User.FindFirstValue(ClaimTypes.NameIdentifier), input.ClientMessageId, input.ImagePng);
             return Results.Accepted(value: receipt);
-        });
+        }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(3 * 1024 * 1024));
         api.MapPost("/conversations/{id}/interrupt", async (string id, HttpContext context, Conversations conversations) =>
         {
             await conversations.Interrupt(id, context.User.FindFirstValue(ClaimTypes.NameIdentifier));
@@ -222,15 +241,30 @@ public static class RelayHost
             return Results.Accepted();
         });
         app.MapHub<ProgressHub>("/events").RequireAuthorization();
+        if (settings.Relay.Enabled)
+            app.Map("/relay", async context => await context.RequestServices.GetRequiredService<RelayGateway>().HandleAsync(context));
         app.MapGet("/", () => Results.Json(new { application = "PocketAgent", version = BuildInfo.Version, client = "Native Android app" }));
+
+        if (settings.Relay.Enabled)
+        {
+            var identity = app.Services.GetRequiredService<RelayIdentity>();
+            var auth = app.Services.GetRequiredService<RelayAuthRegistry>();
+            auth.RegisterHost(identity.HostId, identity.HostToken);
+            if (identity.Client is not null) auth.RegisterClient(identity.Client.Id, identity.Client.Token);
+            ServerDiagnostics.Log("relay", LogLevel.Information, $"relay_node_enabled host_id={identity.HostId} client_configured={identity.Client is not null}");
+        }
         return app;
     }
 }
 
+public sealed record RelayIdentity(Guid HostId, string HostToken, RelayClientIdentity? Client);
+public sealed record RelayClientIdentity(Guid Id, string Token);
+
 public sealed record PairInput(string? Code, string? DeviceName);
 public sealed record CreateInput(string? Title, string? WorkingDirectory = null, string? Model = null, string? ReasoningEffort = null);
 public sealed record ModelInput(string? Model);
+public sealed record ModelSelectionInput(string? Model, string? Effort);
 public sealed record ReasoningInput(string? Effort);
 public sealed record PinInput(bool Pinned);
-public sealed record MessageInput(string? Text, string? ExpectedTurnId = null, string? ClientMessageId = null);
+public sealed record MessageInput(string? Text, string? ExpectedTurnId = null, string? ClientMessageId = null, byte[]? ImagePng = null);
 public sealed record ScheduleInput(string? Text, DateTimeOffset DueAt, string? ClientMessageId = null);

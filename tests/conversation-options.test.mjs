@@ -114,14 +114,32 @@ test('conversation folders and models remain independent across turns and restar
     assert.equal(first.title, basename(folder));
     assert.equal(first.workingDirectory, folder);
     assert.equal(second.workingDirectory, root);
-    assert.equal(second.model, null);
+    assert.equal(second.model, 'gpt-6.1-sol');
+    assert.equal(first.reasoningEffort, 'high');
     const path = `/conversations/${first.id}`;
+    assert.equal(
+      (
+        await relay.request(`${path}/model-selection`, {
+          model: models[1].model,
+          effort: 'invalid',
+        })
+      ).status,
+      400,
+    );
+    const unchanged = await (await relay.request(path)).json();
+    assert.equal(unchanged.model, models[0].model);
+    assert.equal(unchanged.reasoningEffort, 'high');
     await relay.request(`${path}/messages`, { text: 'hold' });
     const running = await until(async () => {
       const state = await (await relay.request(path)).json();
       return state.activeTurnId && state;
     });
     assert.equal((await relay.request(`${path}/model`, { model: models[1].model })).status, 409);
+    assert.equal(
+      (await relay.request(`${path}/model-selection`, { model: models[1].model, effort: 'low' }))
+        .status,
+      409,
+    );
     assert.equal((await relay.request(`${path}/archive`, {})).status, 409);
     const text = 'Keep the conversation\u2019s folder \u2014 caf\u00e9 \u6f22\u5b57 \ud83d\ude00';
     await relay.request(`${path}/messages`, { text, expectedTurnId: running.activeTurnId });
@@ -130,7 +148,14 @@ test('conversation folders and models remain independent across turns and restar
     );
     await relay.request(`${path}/interrupt`, {});
     await until(async () => (await (await relay.request(path)).json()).status === 'interrupted');
-    assert.equal((await relay.request(`${path}/model`, { model: models[1].model })).status, 200);
+    const updated = await relay.request(`${path}/model-selection`, {
+      model: models[1].model,
+      effort: 'low',
+    });
+    assert.equal(updated.status, 200);
+    const updatedSnapshot = await updated.json();
+    assert.equal(updatedSnapshot.model, models[1].model);
+    assert.equal(updatedSnapshot.reasoningEffort, 'low');
     const directory = relay.directory;
     await relay.stop();
     relay = await startRelay({
@@ -139,12 +164,56 @@ test('conversation folders and models remain independent across turns and restar
     });
     relay.authenticateBearer(paired.token);
     assert.equal((await (await relay.request('/conversations')).json()).length, 2);
+    assert.equal((await (await relay.request(path)).json()).reasoningEffort, 'low');
     assert.equal((await relay.request(`${path}/messages`, { text: 'hold' })).status, 202);
     const provider = JSON.parse(await readFile(resolve(directory, 'fixture-history.json'), 'utf8'));
     assert.equal(provider[first.id].cwd, folder);
     assert.equal(provider[first.id].model, models[1].model);
     assert.equal(provider[second.id].cwd, root);
     assert.equal((await (await relay.request(path)).json()).workingDirectory, folder);
+  } finally {
+    await relay.stop();
+  }
+});
+
+test('empty new and reset conversations survive a server restart', async () => {
+  const extraEnv = { POCKETAGENT_FIXTURE_DEFER_EMPTY_THREADS: '1' };
+  let relay = await startRelay({ extraEnv });
+  try {
+    const paired = await relay.pairNative();
+    const model = 'gpt-5.6-sol';
+    const create = async (title) => {
+      const response = await relay.request('/conversations', {
+        title,
+        model,
+        reasoningEffort: 'low',
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const fresh = await create('Fresh after restart');
+    const source = await create('Reset after restart');
+    const reset = await relay.request(`/conversations/${source.id}/reset`, {});
+    assert.equal(reset.status, 200);
+    const replacement = await reset.json();
+    assert.notEqual(replacement.id, source.id);
+    const dataDirectory = relay.directory;
+    await relay.stop();
+    relay = await startRelay({ dataDirectory, extraEnv });
+    relay.authenticateBearer(paired.token);
+    for (const original of [fresh, replacement]) {
+      const path = `/conversations/${original.id}`;
+      const reopened = await relay.request(path);
+      assert.equal(reopened.status, 200);
+      const state = await reopened.json();
+      assert.equal(state.status, 'idle');
+      assert.equal(state.title, original.title);
+      assert.equal(state.workingDirectory, original.workingDirectory);
+      assert.equal(state.model, model);
+      assert.equal(state.reasoningEffort, 'low');
+      assert.deepEqual(state.items, []);
+      assert.equal((await relay.request(`${path}/messages`, { text: 'hold' })).status, 202);
+    }
   } finally {
     await relay.stop();
   }
@@ -228,13 +297,15 @@ test('legacy database migration retains conversation folders and saved history',
     const paired = await relay.pairNative();
     const accessDatabase = new DatabaseSync(resolve(directory, 'pocketagent.db'));
     accessDatabase
-      .prepare('INSERT INTO conversation_access(conversation_id,device_id,granted_at) VALUES (?,?,?)')
+      .prepare(
+        'INSERT INTO conversation_access(conversation_id,device_id,granted_at) VALUES (?,?,?)',
+      )
       .run(id, paired.deviceId, Math.floor(Date.now() / 1000));
     accessDatabase.close();
     const existing = await (await relay.request(`/conversations/${id}`)).json();
     assert.equal(existing.title, 'Existing conversation');
     assert.equal(existing.workingDirectory, root);
-    assert.equal(existing.model, null);
+    assert.equal(existing.model, 'gpt-6.1-sol');
     assert.equal(existing.archived, false);
     assert.equal(
       (await relay.request(`/conversations/${id}/messages`, { text: 'hold' })).status,

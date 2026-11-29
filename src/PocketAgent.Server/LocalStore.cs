@@ -9,7 +9,7 @@ public sealed record ConversationAccess(string ConversationId, string DeviceId, 
 public sealed record ConversationReference(string Id, string Title, DateTimeOffset CreatedAt, string WorkingDirectory, string? Model = null, bool Archived = false, string? ReasoningEffort = null, bool Pinned = false, DateTimeOffset? LastMessageAt = null);
 public sealed record ScheduledMessage(string Id, string ConversationId, string Text, DateTimeOffset DueAt, DateTimeOffset NextAttemptAt,
     string Status, string Reason, string? Error, [property: System.Text.Json.Serialization.JsonIgnore] string? DeviceId);
-public sealed record MessageDelivery(string ConversationId, string ClientMessageId, string Text, string Status, string? ScheduleId, string? Error);
+public sealed record MessageDelivery(string ConversationId, string ClientMessageId, string Text, string Status, string? ScheduleId, string? Error, string? AttachmentFingerprint);
 
 public sealed class LocalStore
 {
@@ -44,6 +44,12 @@ public sealed class LocalStore
                 command.CommandText = $"ALTER TABLE conversations ADD COLUMN {name} {definition}";
                 command.ExecuteNonQuery();
             }
+        command.CommandText = "SELECT count(*) FROM pragma_table_info('message_deliveries') WHERE name = 'attachment_fingerprint'";
+        if (Convert.ToInt64(command.ExecuteScalar()) == 0)
+        {
+            command.CommandText = "ALTER TABLE message_deliveries ADD COLUMN attachment_fingerprint TEXT";
+            command.ExecuteNonQuery();
+        }
     }
 
     private SqliteConnection Open()
@@ -56,17 +62,18 @@ public sealed class LocalStore
     public MessageDelivery? Delivery(string conversationId, string clientMessageId)
     {
         using var connection = Open(); using var command = connection.CreateCommand();
-        command.CommandText = "SELECT conversation_id,client_message_id,text,status,schedule_id,error FROM message_deliveries WHERE conversation_id=$conversation AND client_message_id=$client";
+        command.CommandText = "SELECT conversation_id,client_message_id,text,status,schedule_id,error,attachment_fingerprint FROM message_deliveries WHERE conversation_id=$conversation AND client_message_id=$client";
         command.Parameters.AddWithValue("$conversation", conversationId); command.Parameters.AddWithValue("$client", clientMessageId);
         using var reader = command.ExecuteReader();
-        return reader.Read() ? new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5)) : null;
+        return reader.Read() ? new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6)) : null;
     }
 
-    public bool BeginDelivery(string conversationId, string clientMessageId, string text)
+    public bool BeginDelivery(string conversationId, string clientMessageId, string text, string? attachmentFingerprint = null)
     {
         using var connection = Open(); using var command = connection.CreateCommand();
-        command.CommandText = "INSERT OR IGNORE INTO message_deliveries(conversation_id,client_message_id,text,status,created_at) VALUES($conversation,$client,$text,'pending',$created)";
+        command.CommandText = "INSERT OR IGNORE INTO message_deliveries(conversation_id,client_message_id,text,status,created_at,attachment_fingerprint) VALUES($conversation,$client,$text,'pending',$created,$attachment)";
         command.Parameters.AddWithValue("$conversation", conversationId); command.Parameters.AddWithValue("$client", clientMessageId); command.Parameters.AddWithValue("$text", text); command.Parameters.AddWithValue("$created", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        command.Parameters.AddWithValue("$attachment", (object?)attachmentFingerprint ?? DBNull.Value);
         return command.ExecuteNonQuery() == 1;
     }
 
@@ -187,6 +194,51 @@ public sealed class LocalStore
         ServerDiagnostics.Log("conversation", LogLevel.Information, $"conversation_saved conversation_id={id} owner={(deviceId is null ? "desktop" : "device")}");
     }
 
+    public void ResetConversation(string oldId, string newId, ConversationReference source)
+    {
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            INSERT INTO conversations (id,title,created_at,repository,model,archived,reasoning_effort,pinned,last_message_at)
+            SELECT $new,$title,$created,$repository,$model,0,$reasoning,$pinned,NULL
+            FROM conversations
+            WHERE id=$old AND archived=0
+              AND NOT EXISTS (SELECT 1 FROM scheduled_messages WHERE conversation_id=$old AND status='dispatching');
+            """;
+        command.Parameters.AddWithValue("$new", newId);
+        command.Parameters.AddWithValue("$old", oldId);
+        command.Parameters.AddWithValue("$title", source.Title);
+        command.Parameters.AddWithValue("$created", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        command.Parameters.AddWithValue("$repository", source.WorkingDirectory);
+        command.Parameters.AddWithValue("$model", (object?)source.Model ?? DBNull.Value);
+        command.Parameters.AddWithValue("$reasoning", (object?)source.ReasoningEffort ?? DBNull.Value);
+        command.Parameters.AddWithValue("$pinned", source.Pinned ? 1 : 0);
+        if (command.ExecuteNonQuery() != 1)
+            throw new ApiException(409, "Finish scheduled delivery before resetting this conversation.");
+
+        command.CommandText = "INSERT INTO conversation_access(conversation_id,device_id,granted_at) SELECT $new,device_id,$granted FROM conversation_access WHERE conversation_id=$old";
+        command.Parameters.Clear();
+        command.Parameters.AddWithValue("$new", newId);
+        command.Parameters.AddWithValue("$old", oldId);
+        command.Parameters.AddWithValue("$granted", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        command.ExecuteNonQuery();
+
+        command.CommandText = "UPDATE conversations SET archived=1 WHERE id=$old AND archived=0";
+        command.Parameters.Clear();
+        command.Parameters.AddWithValue("$old", oldId);
+        if (command.ExecuteNonQuery() != 1)
+            throw new ApiException(409, "This conversation changed before it could be reset.");
+
+        command.CommandText = "UPDATE scheduled_messages SET status='canceled',error='Conversation reset.' WHERE conversation_id=$old AND status='pending'";
+        command.Parameters.Clear();
+        command.Parameters.AddWithValue("$old", oldId);
+        command.ExecuteNonQuery();
+        transaction.Commit();
+        ServerDiagnostics.Log("conversation", LogLevel.Information, $"conversation_reset old_conversation_id={oldId} new_conversation_id={newId}");
+    }
+
     public ConversationReference[] Conversations(bool includeArchived = false, string? deviceId = null)
     {
         using var connection = Open();
@@ -278,11 +330,14 @@ public sealed class LocalStore
         return [.. ids];
     }
 
-    public void SetModel(string id, string model)
+    public void SetModelSelection(string id, string model, string? effort)
     {
-        using var connection = Open(); using var command = connection.CreateCommand();
-        command.CommandText = "UPDATE conversations SET model=$model WHERE id=$id AND archived=0";
-        command.Parameters.AddWithValue("$id", id); command.Parameters.AddWithValue("$model", model);
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE conversations SET model=$model, reasoning_effort=$reasoning WHERE id=$id AND archived=0";
+        command.Parameters.AddWithValue("$id", id);
+        command.Parameters.AddWithValue("$model", model);
+        command.Parameters.AddWithValue("$reasoning", (object?)effort ?? DBNull.Value);
         if (command.ExecuteNonQuery() != 1) throw new ApiException(404, "Conversation not found.");
     }
 

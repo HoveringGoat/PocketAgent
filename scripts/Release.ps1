@@ -10,6 +10,7 @@ param(
     [switch]$InstallPrerequisites,
     [switch]$UpdateExisting,
     [switch]$CommitChanges,
+    [switch]$CiSigning,
     [string]$Repository = 'HoveringGoat/PocketAgent',
     [string]$NotesFile
 )
@@ -258,6 +259,7 @@ function Invoke-ReleaseTestGate([string]$dotnetCommand) {
 
     $networkChecksProject = Join-Path $projectRoot 'tests/PocketAgent.NetworkChecks/PocketAgent.NetworkChecks.csproj'
     $desktopChecksProject = Join-Path $projectRoot 'tests/PocketAgent.DesktopChecks/PocketAgent.DesktopChecks.csproj'
+    $relayChecksProject = Join-Path $projectRoot 'tests/PocketAgent.RelayChecks/PocketAgent.RelayChecks.csproj'
     $serverDll = Join-Path $projectRoot 'src/PocketAgent.Server/bin/Release/net10.0/PocketAgent.Server.dll'
     $previousServerDll = $env:POCKETAGENT_TEST_SERVER_DLL
     $previousNode = $env:POCKETAGENT_TEST_NODE
@@ -266,9 +268,11 @@ function Invoke-ReleaseTestGate([string]$dotnetCommand) {
         Invoke-Checked $dotnetCommand @('restore', 'PocketAgent.slnx', '--locked-mode') 'Release test gate dependency restore failed for the solution.'
         Invoke-Checked $dotnetCommand @('restore', $networkChecksProject, '--locked-mode') 'Release test gate dependency restore failed for NetworkChecks.'
         Invoke-Checked $dotnetCommand @('restore', $desktopChecksProject, '--locked-mode') 'Release test gate dependency restore failed for DesktopChecks.'
+        Invoke-Checked $dotnetCommand @('restore', $relayChecksProject, '--locked-mode') 'Release test gate dependency restore failed for RelayChecks.'
         Invoke-Checked $dotnetCommand @('build', 'PocketAgent.slnx', '--no-restore', '-c', 'Release') 'Release test gate solution build failed.'
         Invoke-Checked $dotnetCommand @('build', $networkChecksProject, '--no-restore', '-c', 'Release') 'Release test gate NetworkChecks build failed.'
         Invoke-Checked $dotnetCommand @('build', $desktopChecksProject, '--no-restore', '-c', 'Release') 'Release test gate DesktopChecks build failed.'
+        Invoke-Checked $dotnetCommand @('build', $relayChecksProject, '--no-restore', '-c', 'Release') 'Release test gate RelayChecks build failed.'
         if (!(Test-Path -LiteralPath $serverDll)) { throw "Release test gate server assembly was not produced: $serverDll" }
 
         $env:POCKETAGENT_TEST_SERVER_DLL = $serverDll
@@ -276,6 +280,7 @@ function Invoke-ReleaseTestGate([string]$dotnetCommand) {
         Invoke-Checked $nodeCommand @('--test', 'tests/conversation-options.test.mjs') 'Release test gate conversation/session tests failed.'
         Invoke-Checked $dotnetCommand @('run', '--project', $networkChecksProject, '--no-build', '-c', 'Release') 'Release test gate NetworkChecks failed.'
         Invoke-Checked $dotnetCommand @('run', '--project', $desktopChecksProject, '--no-build', '-c', 'Release') 'Release test gate DesktopChecks failed.'
+        Invoke-Checked $dotnetCommand @('run', '--project', $relayChecksProject, '--no-build', '-c', 'Release') 'Release test gate RelayChecks failed.'
         Write-Output 'Mandatory release test gate passed.'
     }
     finally {
@@ -284,15 +289,26 @@ function Invoke-ReleaseTestGate([string]$dotnetCommand) {
     }
 }
 
-function Invoke-UpdaterArtifactCheck([string]$releaseDirectory, [string]$version) {
+function Invoke-UpdaterArtifactCheck([string]$releaseDirectory, [string]$version, [string]$iscc, [string]$desktopDirectory) {
     $script = Join-Path $projectRoot 'tests/updater-artifact-check.ps1'
     if (!(Test-Path -LiteralPath $script)) { throw "Updater artifact check script was not found: $script" }
     $powershellCommand = Get-Command powershell.exe -ErrorAction SilentlyContinue
     if (!$powershellCommand) { $powershellCommand = Get-Command pwsh.exe -ErrorAction SilentlyContinue }
     if (!$powershellCommand) { throw 'The disposable updater test requires a PowerShell host.' }
     $powershell = $powershellCommand.Source
+    # The test installer uses the same payload and setup script with isolated
+    # Windows registration. Its subdirectory is excluded from release uploads.
+    $fixtureDirectory = Join-Path $releaseDirectory 'updater-test'
+    Invoke-Checked $iscc @(
+        '/DUpdaterTest=1', "/DAppVersion=$version", "/DSourceDir=$desktopDirectory",
+        "/DOutputDir=$fixtureDirectory", "/DOutputBaseFilename=PocketAgent-$version-Setup",
+        "/DProjectRoot=$projectRoot", (Join-Path $projectRoot 'installer/PocketAgent.iss')
+    ) 'Inno Setup failed to create the isolated updater test installer.'
+    $fixtureInstaller = Join-Path $fixtureDirectory "PocketAgent-$version-Setup.exe"
+    (Get-FileHash -LiteralPath $fixtureInstaller -Algorithm SHA256).Hash | Set-Content -LiteralPath ($fixtureInstaller + '.sha256')
     Invoke-Checked $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script,
-        '-ReleaseDirectory', $releaseDirectory, '-Version', $version) 'Disposable updater install test failed.'
+        '-ReleaseDirectory', $fixtureDirectory, '-PackageDirectory', $desktopDirectory,
+        '-Version', $version) 'Disposable updater install test failed.'
 }
 
 $desktopVersion = Get-ProjectVersion
@@ -301,6 +317,9 @@ if (!$Version) { $Version = if ($Target -eq 'Android') { $androidVersion } else 
 Assert-SemanticVersion $Version
 if ($Publish -and $Target -eq 'All') {
     throw 'Publishing Target All is disabled. Publish Desktop and Android separately so each client receives its own update-channel release.'
+}
+if ($CiSigning -and $Target -ne 'Android') {
+    throw '-CiSigning is only valid for an Android release.'
 }
 if ($Target -in @('All', 'Desktop') -and $Version -ne $desktopVersion) {
     throw "Requested desktop release version $Version does not match Directory.Build.props version $desktopVersion. Update the desktop version, then rerun the release script."
@@ -340,19 +359,16 @@ if ((Test-Path -LiteralPath $releaseDirectory) -and !$Clean) {
 
 $buildParameters = @{ Publish = $true; Target = $Target; Version = $Version }
 if ($SkipAndroid) { $buildParameters.SkipAndroid = $true }
+if ($CiSigning) { $buildParameters.CiSigning = $true }
 & (Join-Path $PSScriptRoot 'Build.ps1') @buildParameters
 if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
 
 $desktopDirectory = Join-Path $releaseDirectory 'desktop'
-$desktopArchive = Join-Path $releaseDirectory "PocketAgent-$Version-desktop.zip"
 $buildDesktop = $Target -in @('All', 'Desktop')
 $buildAndroid = $Target -eq 'Android' -or ($Target -eq 'All' -and !$SkipAndroid)
 if ($buildDesktop) {
     if (!(Test-Path -LiteralPath $desktopDirectory)) { throw "Desktop publish directory was not created: $desktopDirectory" }
-    if (!(Test-Path -LiteralPath $desktopArchive)) { throw "Desktop archive was not created: $desktopArchive" }
     Assert-PackageHasNoPrivateFiles $desktopDirectory
-    Write-Output 'Running disposable installed-app updater test.'
-    Invoke-UpdaterArtifactCheck $releaseDirectory $Version
 }
 
 $androidAssets = @()
@@ -370,7 +386,7 @@ if ($buildAndroid) {
 if ($buildDesktop -and !$SkipInstaller) {
     $iscc = Resolve-InnoSetup
     if (!$iscc) {
-        throw 'Inno Setup 6 (ISCC.exe) is required for the installer. Install it or rerun with -SkipInstaller to build the portable/Android assets only.'
+        throw 'Inno Setup 6 (ISCC.exe) is required for the installer. Install it or rerun with -SkipInstaller to build Android assets only.'
     }
     $installerArguments = @(
         "/DAppVersion=$Version",
@@ -383,6 +399,11 @@ if ($buildDesktop -and !$SkipInstaller) {
     Invoke-Checked $iscc $installerArguments 'Inno Setup failed to create the desktop installer.'
     $installer = Join-Path $releaseDirectory "PocketAgent-$Version-Setup.exe"
     if (!(Test-Path -LiteralPath $installer)) { throw "Installer output was not created: $installer" }
+    (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + (Split-Path $installer -Leaf) | Set-Content -LiteralPath ($installer + '.sha256')
+}
+if ($buildDesktop -and !$SkipInstaller) {
+    Write-Output 'Running disposable installed-app updater test.'
+    Invoke-UpdaterArtifactCheck $releaseDirectory $Version $iscc $desktopDirectory
 }
 
 $manifest = Write-ChecksumManifest $releaseDirectory $androidAssets

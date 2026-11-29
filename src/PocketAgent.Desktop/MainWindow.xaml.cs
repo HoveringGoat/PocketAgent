@@ -36,8 +36,8 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, List<DisplayItem>> optimisticItems = [];
     private readonly Dictionary<string, List<DisplayItem>> olderHistory = [];
     private readonly Dictionary<string, string?> historyCursors = [];
-    private readonly Dictionary<string, TextBlock> renderedRows = [];
-    private readonly Dictionary<string, (string Type, string Text, string Detail, string Status)> renderedRowState = [];
+    private readonly Dictionary<string, FrameworkElement> renderedRows = [];
+    private readonly Dictionary<string, DisplayItem> renderedRowState = [];
     private readonly HashSet<string> expandedWorkItems = [];
     private readonly HashSet<string> viewedImages = [];
     private ConversationSnapshot? conversation;
@@ -47,19 +47,31 @@ public partial class MainWindow : Window
     private string qrRendered = "";
     private bool refreshing, sending, settingDraft, changingList, closing, transitioning, loadingHistory;
     private DesktopUpdate? pendingUpdate;
+    private (Version Version, bool Accepted)? queuedUpdateOffer;
+    private readonly HashSet<Version> handledUpdateOffers = [];
+    private bool offeringUpdate;
+    private bool installingUpdate;
+    private bool codexIdle;
+    private CodexExecutable? nextCodexExecutable;
     private string? updateHealthFile;
     private string? expectedUpdateVersion;
-    private string? providerModel;
+    private string? renderedConversation;
+    private bool followingLatest = true;
+    private Window? imageViewerWindow;
     private Conversations Conversations => relay!.Services.GetRequiredService<Conversations>();
 
     public MainWindow()
     {
         InitializeComponent();
+        CommandManager.AddPreviewCanExecuteHandler(Composer, CanPasteComposerImage);
+        CommandManager.AddPreviewExecutedHandler(Composer, PasteComposerImage);
         Title = $"PocketAgent Server {BuildInfo.Version}";
         ServerNameDisplay.Text = Environment.MachineName;
         BuildDisplay.Text = $"Desktop {BuildInfo.Version}\n{Environment.ProcessPath}";
         try { settings = DesktopSettings.Load(); }
         catch (Exception) { ErrorDisplay.Text = "Saved settings could not be read. Review and save the setup again."; }
+        RestoreWindowPlacement();
+        OpenSessionsOnStartup();
         RepositorySetting.Text = settings.Host.RepositoryPath;
         var arguments = Environment.GetCommandLineArgs();
         var healthArgument = Array.IndexOf(arguments, "--health-file");
@@ -70,23 +82,36 @@ public partial class MainWindow : Window
         if (RepositorySetting.Text.Length == 0 && repositoryArgument >= 0 && repositoryArgument + 1 < arguments.Length)
             RepositorySetting.Text = arguments[repositoryArgument + 1];
         CodexSetting.Text = settings.Host.CodexExecutable;
+        CodexApiKeyVariableSetting.Text = settings.Host.CodexApiKeyEnvironmentVariable;
+        UpdateCodexCredentialStatus();
         PermissionModeSetting.SelectedValue = settings.Host.PermissionMode;
         StartServerOnLaunchSetting.IsChecked = settings.StartServerOnLaunch;
         LaunchOnWindowsStartupSetting.IsChecked = settings.LaunchOnWindowsStartup;
         CheckUpdatesOnStartupSetting.IsChecked = settings.CheckUpdatesOnStartup;
         CheckUpdatesPeriodicallySetting.IsChecked = settings.CheckUpdatesPeriodically;
         AutomaticUpdatesSetting.IsChecked = settings.AutomaticUpdates;
+        UpdateCodexExtensionOnStartupSetting.IsChecked = settings.UpdateCodexExtensionOnStartup;
         UiScaleSetting.SelectedValue = settings.UiScale;
         ApplyUiScale(settings.UiScale);
+        ComposerSendSetting.SelectedIndex = Enum.IsDefined(settings.ComposerSend) ? (int)settings.ComposerSend : 0;
+        ChatScrollSensitivitySetting.Value = Math.Clamp(settings.ChatScrollSensitivity, 25, 250);
+        UpdateComposerShortcutHelp();
+        transcriptWheelTimer.Tick += AnimateTranscriptWheel;
         HeartbeatSetting.IsChecked = settings.Host.EnableHeartbeats;
         AddressSetting.Text = settings.Host.ListenAddress;
         PortSetting.Text = settings.Host.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         CertificateSetting.Text = settings.Host.CertificatePath;
         DirectOriginSetting.Text = settings.Host.DirectOrigin;
-        if (settings.Host.RepositoryPath.Length == 0) Navigation.SelectedIndex = 2;
+        LoadRelaySetup();
+        if (settings.Host.RepositoryPath.Length == 0)
+        {
+            SettingsTabs.SelectedItem = CodexSettingsTab;
+            Navigation.SelectedIndex = 2;
+        }
         ResolveCodex();
         UpdateNavigationButtons();
-        timer.Tick += async (_, _) => { UpdateElapsedDisplay(); await Refresh(); };
+        timer.Tick += async (_, _) => { UpdateElapsedDisplay(); UpdateRelaySetup(); await Refresh(); };
+        timer.Tick += async (_, _) => await OfferQueuedUpdate();
         timer.Start();
         updateTimer.Tick += async (_, _) => await CheckForUpdatesCore(false);
         updateTimer.Start();
@@ -95,8 +120,47 @@ public partial class MainWindow : Window
 
     private void ResolveCodex()
     {
-        try { var executable = CodexExecutableResolver.Resolve(settings.Host); CodexResolved.Text = $"{executable.Source}\n{executable.Path}"; }
-        catch (Exception exception) { CodexResolved.Text = exception.Message; }
+        try
+        {
+            nextCodexExecutable = CodexExecutableResolver.Resolve(relay?.Services.GetRequiredService<HostSettings>() ?? settings.Host);
+            CodexResolved.Text = $"{nextCodexExecutable.Source}\n{nextCodexExecutable.Path}";
+        }
+        catch (Exception exception)
+        {
+            nextCodexExecutable = null;
+            CodexResolved.Text = exception.Message;
+        }
+        UpdateCodexSwitch();
+    }
+
+    private static bool HasNewerCodexExecutable(HostSettings host, CodexExecutable? running, CodexExecutable? candidate) =>
+        string.IsNullOrWhiteSpace(host.CodexExecutable) && running is not null && candidate?.ExtensionVersion is { } version &&
+        !string.Equals(running.Path, candidate.Path, StringComparison.OrdinalIgnoreCase) &&
+        (running.ExtensionVersion is null || version > running.ExtensionVersion);
+
+    private void UpdateCodexSwitch()
+    {
+        var connection = relay?.Services.GetRequiredService<CodexConnection>();
+        var active = connection?.Executable;
+        var available = relay is not null && HasNewerCodexExecutable(relay.Services.GetRequiredService<HostSettings>(), active, nextCodexExecutable);
+        CodexRestartButton.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
+        CodexRestartButton.IsEnabled = available && codexIdle && !transitioning && CodexUpdateCheckButton.IsEnabled;
+        CodexVersionStatus.Visibility = active is null ? Visibility.Collapsed : Visibility.Visible;
+        var runningLabel = connection is { IsReady: true } ? "Running" : "Last selected";
+        CodexVersionStatus.Text = active is null ? "" : available
+            ? $"{runningLabel}: {active.Source}. Available: {nextCodexExecutable!.Source}.\n{(codexIdle ? "Restart the PocketAgent server to switch." : "Waiting for active work to finish.")}"
+            : $"{runningLabel}: {active.Source}.";
+    }
+
+    private void UpdateCodexCredentialStatus()
+    {
+        CodexApiKeyStatus.Text = !CodexCredentialStore.IsAvailable
+            ? "Protected API-key storage is unavailable on this operating system."
+            : settings.Host.CodexApiKeyOverride && CodexCredentialStore.Exists()
+                ? $"A saved API-key override is present for {settings.Host.CodexApiKeyEnvironmentVariable}. The key value is hidden."
+            : settings.Host.CodexApiKeyOverride
+                ? "A saved API-key override is enabled, but no protected key was found. Enter a replacement before starting Codex."
+                : $"No saved override. Codex may use {settings.Host.CodexApiKeyEnvironmentVariable} from the desktop environment or its own sign-in store.";
     }
 
     private void SelectNavigation(object sender, RoutedEventArgs e)
@@ -104,7 +168,12 @@ public partial class MainWindow : Window
         if (sender is Button { Tag: string tag } && int.TryParse(tag, out var index)) Navigation.SelectedIndex = index;
     }
 
-    private void NavigationSelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateNavigationButtons();
+    private void NavigationSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!ReferenceEquals(e.Source, Navigation)) return;
+        UpdateNavigationButtons();
+        if (Navigation.SelectedIndex == 2 && CodexResolved is not null) ResolveCodex();
+    }
 
     private void UpdateNavigationButtons()
     {
@@ -119,10 +188,16 @@ public partial class MainWindow : Window
     private async Task WindowReady()
     {
         if (Environment.GetCommandLineArgs().Contains("--background", StringComparer.OrdinalIgnoreCase)) WindowState = WindowState.Minimized;
+        DesktopDiagnostics.Log($"desktop ready start_server_on_launch={settings.StartServerOnLaunch} repository_configured={settings.Host.RepositoryPath.Length > 0} saved_conversation={settings.LastSelectedConversationId is not null}");
         WriteUpdateHealth();
         try { StartupRegistration.SetEnabled(settings.LaunchOnWindowsStartup); }
         catch (Exception exception) { UpdateStatus.Text = $"Windows startup registration unavailable: {exception.Message}"; }
-        if (settings.StartServerOnLaunch && settings.Host.RepositoryPath.Length > 0)
+        if (settings.UpdateCodexExtensionOnStartup)
+        {
+            await CheckCodexExtensionUpdateCore();
+            await SwitchToUpdatedCodex();
+        }
+        if (!closing && settings.StartServerOnLaunch && settings.Host.RepositoryPath.Length > 0)
             await StartServerCore();
         if (settings.CheckUpdatesOnStartup)
             await CheckForUpdatesCore(true);
@@ -145,7 +220,7 @@ public partial class MainWindow : Window
         catch (Exception) { ErrorDisplay.Text = "The operation failed. Check the local configuration and restart if needed."; }
     }
 
-    private void SaveConfiguration()
+    private void SaveConfiguration(bool removeRelayEnrollment = false)
     {
         if (relay is not null) throw new InvalidOperationException("Stop the server before changing settings.");
         var candidate = new DesktopSettings
@@ -155,13 +230,24 @@ public partial class MainWindow : Window
             CheckUpdatesOnStartup = CheckUpdatesOnStartupSetting.IsChecked == true,
             CheckUpdatesPeriodically = CheckUpdatesPeriodicallySetting.IsChecked == true,
             AutomaticUpdates = AutomaticUpdatesSetting.IsChecked == true,
+            UpdateCodexExtensionOnStartup = UpdateCodexExtensionOnStartupSetting.IsChecked == true,
+            LastSelectedConversationId = settings.LastSelectedConversationId,
+            WindowLeft = settings.WindowLeft,
+            WindowTop = settings.WindowTop,
+            WindowWidth = settings.WindowWidth,
+            WindowHeight = settings.WindowHeight,
+            WindowMaximized = settings.WindowMaximized,
             UiScale = UiScaleSetting.SelectedValue as string ?? "comfortable",
+            ComposerSend = (ComposerSendMode)ComposerSendSetting.SelectedIndex,
+            ChatScrollSensitivity = (int)ChatScrollSensitivitySetting.Value,
             Host = new HostSettings
             {
                 RepositoryPath = RepositorySetting.Text.Trim(),
                 CodexExecutable = CodexSetting.Text.Trim(),
                 CodexArguments = settings.Host.CodexArguments,
                 CodexExtensionsDirectory = settings.Host.CodexExtensionsDirectory,
+                CodexApiKeyEnvironmentVariable = CodexApiKeyVariableSetting.Text.Trim(),
+                CodexApiKeyOverride = settings.Host.CodexApiKeyOverride || !string.IsNullOrWhiteSpace(CodexApiKeySetting.Password),
                 ListenAddress = AddressSetting.Text.Trim(),
                 Port = int.Parse(PortSetting.Text, System.Globalization.CultureInfo.InvariantCulture),
                 CertificatePath = CertificateSetting.Text.Trim(),
@@ -170,17 +256,67 @@ public partial class MainWindow : Window
                 PinnedCertificate = settings.Host.PinnedCertificate && CertificateSetting.Text.Trim() == settings.Host.CertificatePath,
                 EnableHeartbeats = HeartbeatSetting.IsChecked == true,
                 PermissionMode = PermissionModeSetting.SelectedValue as string ?? "inherit",
-                DataDirectory = DesktopSettings.DirectoryPath
+                DataDirectory = DesktopSettings.DirectoryPath,
+                Relay = ReadRelaySettings(removeRelayEnrollment)
             }
         };
-        candidate.Host.Validate();
+        RuntimeHostSettings(candidate.Host).Validate();
+        if (!string.IsNullOrWhiteSpace(CodexApiKeySetting.Password))
+            CodexCredentialStore.Save(CodexApiKeySetting.Password);
         candidate.Save(); settings = candidate;
+        CodexApiKeySetting.Clear();
+        replacingRelayEnrollment = false;
+        RelayEnrollmentSetting.Clear();
+        UpdateRelaySetup();
         StartupRegistration.SetEnabled(candidate.LaunchOnWindowsStartup);
         updateTimer.IsEnabled = candidate.CheckUpdatesPeriodically;
         ResolveCodex();
+        UpdateCodexCredentialStatus();
     }
 
     private async void SaveSettings(object sender, RoutedEventArgs e) => await Act(() => { SaveConfiguration(); ErrorDisplay.Text = "Settings saved."; return Task.CompletedTask; });
+    private async void CheckCodexExtensionUpdate(object sender, RoutedEventArgs e) => await CheckCodexExtensionUpdateCore();
+
+    private async Task CheckCodexExtensionUpdateCore(Func<IProgress<Version>, Task<CodexExtensionUpdateResult>>? check = null)
+    {
+        if (closing || !CodexUpdateCheckButton.IsEnabled) return;
+        CodexUpdateCheckButton.IsEnabled = false;
+        UpdateCodexSwitch();
+        CodexUpdateStatus.Text = "Checking for Codex extension updates…";
+        CodexUpdateProgress.Visibility = Visibility.Visible;
+        var running = true;
+        try
+        {
+            await Dispatcher.Yield(DispatcherPriority.Background);
+            if (closing) return;
+            if (!await CanInstallUpdate())
+            {
+                CodexUpdateStatus.Text = "Codex extension update waiting for all conversations to become idle.";
+                return;
+            }
+            var progress = new Progress<Version>(version =>
+            {
+                if (running) CodexUpdateStatus.Text = $"Installing Codex extension {version}…";
+            });
+            var host = settings.Host;
+            var result = await (check is null
+                ? Task.Run(() => CodexExtensionUpdateService.CheckAsync(host, install: true, installationProgress: progress))
+                : check(progress));
+            CodexUpdateStatus.Text = result.Message;
+        }
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException or IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            DesktopDiagnostics.LogException("codex-extension-update", exception);
+            CodexUpdateStatus.Text = $"Codex extension update unavailable: {exception.Message}";
+        }
+        finally
+        {
+            running = false;
+            CodexUpdateProgress.Visibility = Visibility.Collapsed;
+            CodexUpdateCheckButton.IsEnabled = true;
+            if (!closing) ResolveCodex();
+        }
+    }
     private void UiScaleChanged(object sender, SelectionChangedEventArgs e)
     {
         if (UiScaleSetting.SelectedValue is not string value) return;
@@ -245,15 +381,13 @@ public partial class MainWindow : Window
         var detect = new Button { Content = "Detect public IP", Margin = new Thickness(16, 0, 16, 6), HorizontalAlignment = HorizontalAlignment.Left };
         var detectionStatus = new TextBlock { Text = "Queries api.ipify.org for your IPv4 address. No chat, credentials or pairing code is sent. You can also enter the address manually.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(16, 0, 16, 10) };
         using var lookupCancellation = new CancellationTokenSource();
-        var externalPort = new TextBox { Text = settings.Host.DirectOrigin.Length > 0 ? new Uri(settings.Host.DirectOrigin).Port.ToString(System.Globalization.CultureInfo.InvariantCulture) : PortSetting.Text, Margin = new Thickness(16, 4, 16, 10) };
         var apply = new Button { Content = "Save direct connection", Margin = new Thickness(16) };
         var panel = new StackPanel();
         panel.Children.Add(new TextBlock { Text = "Use your router's public/WAN IPv4 address. No domain, tunnel, relay, or PocketAgent hosting is used. You must configure port forwarding and the firewall yourself.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(16) });
         panel.Children.Add(new TextBlock { Text = "Desktop LAN address (forward traffic here)", Margin = new Thickness(16, 0, 16, 0) }); panel.Children.Add(interfaces);
         panel.Children.Add(new TextBlock { Text = "Choose your physical Wi-Fi/Ethernet adapter, not a VPN or virtual adapter. For the first connection test, disconnect the VPN and use your router's WAN address; a VPN can change both detected IP and reply routing.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(16, 0, 16, 10) });
         panel.Children.Add(new TextBlock { Text = "Router public IPv4 address", Margin = new Thickness(16, 0, 16, 0) }); panel.Children.Add(publicIp); panel.Children.Add(detect); panel.Children.Add(detectionStatus);
-        panel.Children.Add(new TextBlock { Text = "External chat TCP port", Margin = new Thickness(16, 0, 16, 0) }); panel.Children.Add(externalPort);
-        panel.Children.Add(new TextBlock { Text = "Forward only the chat port to this desktop and allow it through Windows Firewall. After starting, scan the QR under Devices or copy its pairing string. Ports 80/443 and Caddy changes are not needed.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(16) }); panel.Children.Add(apply);
+        panel.Children.Add(new TextBlock { Text = $"Use TCP port {PortSetting.Text} for the router, this desktop listener, and Windows Firewall. Forward the router's public port {PortSetting.Text} to this desktop on the same port. After starting, scan the QR under Devices or copy its pairing string. Ports 80/443 and Caddy changes are not needed.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(16) }); panel.Children.Add(apply);
         var dialog = new Window { Title = "Direct internet setup", Owner = this, Content = new ScrollViewer { Content = panel }, Width = 620, MaxHeight = SystemParameters.WorkArea.Height - 60, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         dialog.Closed += (_, _) => lookupCancellation.Cancel();
         detect.Click += async (_, _) =>
@@ -273,20 +407,21 @@ public partial class MainWindow : Window
         apply.Click += (_, _) => dialog.DialogResult = true;
         if (dialog.ShowDialog() != true) return;
         var localIp = ((string)interfaces.SelectedItem).Split(' ')[0];
-        var origin = $"https://{publicIp.Text.Trim()}:{int.Parse(externalPort.Text, System.Globalization.CultureInfo.InvariantCulture)}";
-        var candidate = new HostSettings { RepositoryPath = RepositorySetting.Text.Trim(), DataDirectory = DesktopSettings.DirectoryPath, ListenAddress = localIp, Port = int.Parse(PortSetting.Text, System.Globalization.CultureInfo.InvariantCulture), DirectOrigin = origin, CertificatePath = Path.Combine(DesktopSettings.DirectoryPath, "certificates", "device", "server.pfx"), PinnedCertificate = true };
+        var port = int.Parse(PortSetting.Text, System.Globalization.CultureInfo.InvariantCulture);
+        var origin = $"https://{publicIp.Text.Trim()}:{port}";
+        var candidate = new HostSettings { RepositoryPath = RepositorySetting.Text.Trim(), DataDirectory = DesktopSettings.DirectoryPath, ListenAddress = localIp, Port = port, DirectOrigin = origin, CertificatePath = Path.Combine(DesktopSettings.DirectoryPath, "certificates", "device", "server.pfx"), PinnedCertificate = true };
         candidate.Validate();
         using var setupLease = new HostLease(candidate); setupLease.Acquire();
         await Task.Run(() => PeerCertificates.Provision(candidate));
         AddressSetting.Text = localIp; CertificateSetting.Text = candidate.CertificatePath; DirectOriginSetting.Text = candidate.DirectOrigin;
         settings.Host.PinnedCertificate = true; settings.Host.CertificatePath = candidate.CertificatePath;
         SaveConfiguration();
-        AppDialogs.Show(this, $"Direct connection saved: {candidate.ClientOrigin}\n\nForward external TCP {new Uri(candidate.DirectOrigin).Port} to {localIp} TCP {candidate.Port}, and allow the listener through Windows Firewall. Start the server, then use Devices to scan the pairing QR or copy its pairing string. No certificate installation or ports 80/443 are needed.", "Direct internet setup");
+        AppDialogs.Show(this, $"Direct connection saved: {candidate.ClientOrigin}\n\nForward public TCP {candidate.Port} to {localIp} TCP {candidate.Port}, and allow inbound TCP {candidate.Port} through Windows Firewall. Start the server, then use Devices to scan the pairing QR or copy its pairing string. No certificate installation or ports 80/443 are needed.", "Direct internet setup");
     });
     private async void CheckConnectivity(object sender, RoutedEventArgs e) => await Act(async () =>
     {
         if (relay is null) throw new InvalidOperationException("Start the server before running connection diagnostics.");
-        var report = await relay.Services.GetRequiredService<ConnectivityDiagnostics>().Check();
+            var report = await relay.Services.GetRequiredService<ConnectivityDiagnostics>().Check(WindowsFirewall.IsConfigured);
         var text = new TextBox { Text = string.Join("\n\n", report.Checks), IsReadOnly = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(16) };
         new Window { Title = report.LocalConnectionVerified ? "Connection diagnostics - local HTTPS verified" : "Connection diagnostics - setup needs attention", Owner = this, Content = text, Width = 760, Height = 580, WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
     });
@@ -318,29 +453,77 @@ public partial class MainWindow : Window
         await Act(async () =>
         {
             SaveConfiguration();
-            if (IPAddress.TryParse(settings.Host.ListenAddress, out var listenAddress) && !IPAddress.IsLoopback(listenAddress) && !WindowsFirewall.IsConfigured(settings.Host.Port))
+            var host = RuntimeHostSettings(settings.Host);
+            host.CodexApiKey = host.CodexApiKeyOverride ? CodexCredentialStore.Read() : null;
+            if (IPAddress.TryParse(host.ListenAddress, out var listenAddress) && !IPAddress.IsLoopback(listenAddress) && !WindowsFirewall.IsConfigured(host.Port))
             {
-                var choice = AppDialogs.Show(this, $"Allow inbound TCP {settings.Host.Port} through Windows Firewall? PocketAgent will create one port-based rule named '{WindowsFirewall.RuleName(settings.Host.Port)}'. It is tied to the port, not this version's executable path, so future updates will not prompt again. The rule is needed for phone connections and can be removed from Windows Firewall later.", "Windows Firewall", MessageBoxButton.YesNo);
-                if (choice == MessageBoxResult.Yes && !await Task.Run(() => WindowsFirewall.TryConfigure(settings.Host.Port)))
+                var choice = AppDialogs.Show(this, $"Allow inbound TCP {host.Port} through Windows Firewall? PocketAgent will create one port-based rule named '{WindowsFirewall.RuleName(host.Port)}'. It is tied to the port, not this version's executable path, so future updates will not prompt again. The rule is needed for inbound connections and can be removed from Windows Firewall later.", "Windows Firewall", MessageBoxButton.YesNo);
+                if (choice == MessageBoxResult.Yes && !await Task.Run(() => WindowsFirewall.TryConfigure(host.Port)))
                     throw new InvalidOperationException("Windows Firewall rule was not created. The server was not started.");
             }
-            var candidate = RelayHost.Create([], settings.Host);
-            try { await candidate.StartAsync(); }
-            catch { await candidate.DisposeAsync(); throw; }
-            relay = candidate;
-            sessionSignature = "";
-            ConnectionAddress.Text = settings.Host.ClientOrigin;
-            SetServerToggle(true); SaveButton.IsEnabled = false;
-            PermissionModeSetting.IsEnabled = false;
-            try
-            {
-                var status = await relay.Services.GetRequiredService<ProviderDiagnostics>().Check();
-                providerModel = status.ConfiguredModel ?? status.DefaultModel;
-            }
-            catch { providerModel = null; }
-            await Refresh();
+            await StartServer(host);
         });
         transitioning = false; SetServerToggle(relay is not null);
+        UpdateCodexSwitch();
+    }
+
+    private async Task StartServer(HostSettings host)
+    {
+        var candidate = RelayHost.Create([], host);
+        try { await candidate.StartAsync(); }
+        catch { await candidate.DisposeAsync(); throw; }
+        relay = candidate;
+        sessionSignature = "";
+        ConnectionAddress.Text = host.ClientOrigin;
+        SetDevicesRelayClientMode(host.Relay.ConnectsUpstream);
+        SetServerToggle(true, "Starting...", false); SaveButton.IsEnabled = false;
+        PermissionModeSetting.IsEnabled = false;
+        ResolveCodex();
+        await Refresh();
+    }
+
+    private async void RestartUsingUpdatedCodex(object sender, RoutedEventArgs e) => await SwitchToUpdatedCodex();
+
+    private async Task SwitchToUpdatedCodex()
+    {
+        if (relay is not { } running || transitioning || closing || installingUpdate || !CodexUpdateCheckButton.IsEnabled) return;
+        ResolveCodex();
+        var host = running.Services.GetRequiredService<HostSettings>();
+        if (!HasNewerCodexExecutable(host, running.Services.GetRequiredService<CodexConnection>().Executable, nextCodexExecutable)) return;
+        var expected = nextCodexExecutable!;
+        transitioning = true;
+        SetServerToggle(true, "Restarting…", false);
+        UpdateCodexSwitch();
+        try
+        {
+            if (!await running.Services.GetRequiredService<Conversations>().TryPrepareIdleRestart())
+            {
+                codexIdle = false;
+                return;
+            }
+            CodexUpdateStatus.Text = $"Restarting PocketAgent to use {expected.Source}…";
+            CodexUpdateProgress.Visibility = Visibility.Visible;
+            CodexUpdateCheckButton.IsEnabled = false;
+            await Shutdown();
+            await StartServer(host);
+            var connection = relay?.Services.GetRequiredService<CodexConnection>();
+            CodexUpdateStatus.Text = connection is { IsReady: true } && connection.Executable?.Path.Equals(expected.Path, StringComparison.OrdinalIgnoreCase) == true
+                ? $"Now using {expected.Source}."
+                : "The server restarted, but could not confirm the updated Codex executable. Check the Codex connection for details.";
+        }
+        catch (Exception exception)
+        {
+            DesktopDiagnostics.LogException("codex-update-restart", exception);
+            CodexUpdateStatus.Text = $"Could not restart with the updated Codex version: {exception.Message}";
+        }
+        finally
+        {
+            transitioning = false;
+            SetServerToggle(relay is not null);
+            CodexUpdateProgress.Visibility = Visibility.Collapsed;
+            CodexUpdateCheckButton.IsEnabled = true;
+            UpdateCodexSwitch();
+        }
     }
 
     private async void CheckForUpdates(object sender, RoutedEventArgs e) => await CheckForUpdatesCore(false, true);
@@ -352,60 +535,144 @@ public partial class MainWindow : Window
         AppDialogs.Show(this, notes, $"PocketAgent {pendingUpdate.Version} release notes");
     }
 
-    private async Task CheckForUpdatesCore(bool startup, bool userRequested = false)
+    private async Task CheckForUpdatesCore(bool startup, bool userRequested = false, Func<Task<DesktopUpdate?>>? check = null)
     {
+        if (closing || installingUpdate || offeringUpdate || !DesktopUpdateCheckButton.IsEnabled) return;
         if (startup && !settings.CheckUpdatesOnStartup) return;
         if (!startup && !userRequested && !settings.CheckUpdatesPeriodically) return;
+        DesktopUpdateCheckButton.IsEnabled = false;
+        DesktopUpdateInstallButton.IsEnabled = false;
+        UpdateStatus.Text = "Checking for PocketAgent updates…";
+        DesktopUpdateProgress.Visibility = Visibility.Visible;
         try
         {
-            var update = await UpdateService.CheckAsync();
+            await Dispatcher.Yield(DispatcherPriority.Background);
+            if (closing) return;
+            var update = await (check is null ? UpdateService.CheckAsync() : check());
+            DesktopUpdateProgress.Visibility = Visibility.Collapsed;
             pendingUpdate = update;
+            if (queuedUpdateOffer?.Version != update?.Version || string.IsNullOrWhiteSpace(update?.Sha256)) queuedUpdateOffer = null;
             UpdateNotesButton.Visibility = update is null ? Visibility.Collapsed : Visibility.Visible;
             UpdateStatus.Text = update is null ? $"You are running the latest available desktop version ({BuildInfo.Version})." : $"Desktop update {update.Version} is available.";
-            if (update is not null && settings.AutomaticUpdates)
-                await InstallUpdateCore(false);
+            if (update is not null && (startup || settings.AutomaticUpdates) && !handledUpdateOffers.Contains(update.Version))
+            {
+                if (string.IsNullOrWhiteSpace(update.Sha256))
+                    UpdateStatus.Text += " This release does not publish an installer checksum.";
+                else
+                    queuedUpdateOffer ??= (update.Version, false);
+            }
         }
         catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException)
         {
             UpdateNotesButton.Visibility = Visibility.Collapsed;
             UpdateStatus.Text = $"Update check unavailable: {exception.Message}";
         }
+        finally
+        {
+            DesktopUpdateProgress.Visibility = Visibility.Collapsed;
+            DesktopUpdateCheckButton.IsEnabled = true;
+            DesktopUpdateInstallButton.IsEnabled = true;
+        }
+        await OfferQueuedUpdate();
+    }
+
+    private async Task OfferQueuedUpdate()
+    {
+        if (queuedUpdateOffer is not { } offer || pendingUpdate?.Version != offer.Version || offeringUpdate ||
+            installingUpdate || transitioning || closing || !DesktopUpdateCheckButton.IsEnabled) return;
+        offeringUpdate = true;
+        try
+        {
+            if (!await CanInstallUpdate())
+            {
+                UpdateStatus.Text = $"Desktop update {offer.Version} is waiting for conversations to become idle.";
+                return;
+            }
+            if (closing || transitioning || installingUpdate || queuedUpdateOffer != offer || !DesktopUpdateCheckButton.IsEnabled) return;
+            if (!offer.Accepted && !settings.AutomaticUpdates)
+            {
+                if (!IsVisible || WindowState == WindowState.Minimized) return;
+                var choice = AppDialogs.Show(this,
+                    $"PocketAgent {offer.Version} is available. Install it now and restart PocketAgent?",
+                    "PocketAgent update available", MessageBoxButton.YesNo, yesLabel: "Install update", noLabel: "Later");
+                if (choice != MessageBoxResult.Yes)
+                {
+                    FinishUpdateOffer(offer.Version);
+                    UpdateStatus.Text = $"Desktop update {offer.Version} is available to install from Settings.";
+                    return;
+                }
+            }
+            queuedUpdateOffer = (offer.Version, true);
+            await InstallUpdateCore(false);
+        }
+        finally { offeringUpdate = false; }
+    }
+
+    private void FinishUpdateOffer(Version version)
+    {
+        handledUpdateOffers.Add(version);
+        if (queuedUpdateOffer?.Version == version) queuedUpdateOffer = null;
     }
 
     private async void InstallUpdate(object sender, RoutedEventArgs e) => await InstallUpdateCore(true);
 
     private async Task InstallUpdateCore(bool userRequested)
     {
-        if (pendingUpdate is null)
+        if (installingUpdate || closing || transitioning) return;
+        var version = pendingUpdate?.Version;
+        installingUpdate = true;
+        try
+        {
+            var deferred = await InstallPendingUpdate(userRequested);
+            if (version is null) return;
+            if (!deferred) FinishUpdateOffer(version);
+            else if (queuedUpdateOffer?.Version == version) queuedUpdateOffer = (version, true);
+        }
+        finally { installingUpdate = false; }
+    }
+
+    private async Task<bool> InstallPendingUpdate(bool userRequested)
+    {
+        if (pendingUpdate is not { } update)
         {
             UpdateStatus.Text = "Check for updates before installing.";
-            return;
+            return false;
         }
-        if (pendingUpdate.Sha256 is null)
+        if (string.IsNullOrWhiteSpace(update.Sha256))
         {
             UpdateStatus.Text = "This release does not publish a checksum, so PocketAgent will not install it automatically.";
-            return;
+            return false;
         }
-        if (relay is not null)
+        if (!await CanInstallUpdate())
         {
-            var sessions = await Conversations.List();
-            if (sessions.Any(session => session.Status is "running" or "awaiting-input" or "starting" or "uncertain"))
-            {
-                UpdateStatus.Text = "Update waiting for all conversations to become idle.";
-                if (userRequested) AppDialogs.Show(this, UpdateStatus.Text, "Update waiting");
-                return;
-            }
+            UpdateStatus.Text = "Update waiting for all conversations to become idle.";
+            if (userRequested) AppDialogs.Show(this, UpdateStatus.Text, "Update waiting");
+            return true;
         }
-        var updater = UpdateService.Launch(pendingUpdate, Environment.ProcessId);
-        if (updater is null)
+        if (closing) return false;
+        if (transitioning) return true;
+        var deferred = false;
+        if (!UpdateDownloadDialog.Show(this, update, async () =>
         {
-            UpdateStatus.Text = "The updater is not included in this development build. Install the packaged desktop release to update automatically.";
-            return;
+            deferred = !await CanInstallUpdate();
+            return !deferred;
+        }))
+        {
+            UpdateStatus.Text = deferred ? "Update waiting for all conversations to become idle." : "The update did not start.";
+            return deferred;
         }
         closing = true;
         timer.Stop(); updateTimer.Stop();
-        await Shutdown();
-        Close();
+        try { await Shutdown(); }
+        finally { Close(); }
+        return false;
+    }
+
+    private async Task<bool> CanInstallUpdate()
+    {
+        if (relay is not { } running) return true;
+        var sessions = await running.Services.GetRequiredService<Conversations>().List();
+        return relay == running && !sessions.Any(session => PocketAgent.Conversations.IsActiveStatus(session.Status));
     }
     private async Task<bool> ConfirmStop()
     {
@@ -418,15 +685,17 @@ public partial class MainWindow : Window
     private async Task Shutdown()
     {
         var running = relay; relay = null;
+        codexIdle = false;
+        UpdateCodexSwitch();
         if (running is not null)
         {
             try { await running.StopAsync(); }
             finally { await running.DisposeAsync(); }
         }
-        selected = null; conversation = null; rendered = ""; SessionList.ItemsSource = null;
-        providerModel = null;
+        selected = null; conversation = null; rendered = ""; renderedConversation = null; JumpToLatestButton.Visibility = Visibility.Collapsed; SessionList.ItemsSource = null;
         ConversationPanel.IsEnabled = false; ConversationActions.IsEnabled = false; InterruptButton.Visibility = Visibility.Hidden; ConversationLocation.Text = ""; ConversationMeta.Text = "No active conversation"; Transcript.Children.Clear(); Composer.Text = ""; ScheduledSummaryButton.Visibility = Visibility.Collapsed;
         PairingQr.Source = null; qrRendered = "";
+        SetDevicesRelayClientMode(false);
         PairingDisplay.Text = ""; DeviceList.Children.Clear(); ConnectionAddress.Text = "";
         SetServerToggle(false); SaveButton.IsEnabled = true;
         PermissionModeSetting.IsEnabled = true;
@@ -436,7 +705,71 @@ public partial class MainWindow : Window
         ServerToggle.IsChecked = running;
         ServerToggle.Content = label ?? (running ? "ON" : "OFF");
         ServerToggle.IsEnabled = enabled;
+        UpdateRelaySetup();
     }
+
+    private void SetDevicesRelayClientMode(bool client)
+    {
+        DevicesHeading.Text = client ? "Pair your phone through the relay" : "Connect your phone";
+        if (!client) CertificateStatus.Text = "";
+    }
+
+    private void OpenSessionsOnStartup()
+    {
+        if (settings.Host.RepositoryPath.Length > 0) Navigation.SelectedIndex = 0;
+    }
+
+    private void RestoreWindowPlacement()
+    {
+        if (settings.WindowWidth is not { } width || settings.WindowHeight is not { } height ||
+            width < MinWidth || height < MinHeight || double.IsNaN(width) || double.IsNaN(height)) return;
+        Width = width;
+        Height = height;
+        if (settings.WindowLeft is not { } left || settings.WindowTop is not { } top || double.IsNaN(left) || double.IsNaN(top)) return;
+        var visible = left + width > SystemParameters.VirtualScreenLeft &&
+            left < SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth &&
+            top + height > SystemParameters.VirtualScreenTop &&
+            top < SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight;
+        if (!visible) return;
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Left = left;
+        Top = top;
+        if (settings.WindowMaximized) WindowState = WindowState.Maximized;
+    }
+
+    private void SaveWindowPlacement()
+    {
+        var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
+        if (double.IsNaN(bounds.Left) || double.IsNaN(bounds.Top) || double.IsNaN(bounds.Width) || double.IsNaN(bounds.Height) ||
+            bounds.Width < MinWidth || bounds.Height < MinHeight) return;
+        settings.WindowLeft = bounds.Left;
+        settings.WindowTop = bounds.Top;
+        settings.WindowWidth = bounds.Width;
+        settings.WindowHeight = bounds.Height;
+        settings.WindowMaximized = WindowState == WindowState.Maximized;
+        try { settings.Save(); }
+        catch (Exception exception) { DesktopDiagnostics.LogException("window-placement-save", exception); }
+    }
+
+    private void RememberSelectedConversation(string? conversationId)
+    {
+        settings.LastSelectedConversationId = conversationId;
+        try { settings.Save(); }
+        catch (Exception exception) { DesktopDiagnostics.LogException("conversation-selection-save", exception); }
+    }
+
+    private string? RestoreLastSelectedConversation(ConversationSummary[] sessions)
+    {
+        var saved = settings.LastSelectedConversationId;
+        if (!string.IsNullOrWhiteSpace(saved) && sessions.Any(session => session.Id == saved)) return saved;
+        if (!string.IsNullOrWhiteSpace(saved)) RememberSelectedConversation(null);
+        return sessions
+            .OrderByDescending(session => session.LastMessageAt ?? DateTimeOffset.MinValue)
+            .ThenByDescending(session => session.CreatedAt)
+            .Select(session => session.Id)
+            .FirstOrDefault();
+    }
+
     private async void WindowClosing(object? sender, CancelEventArgs e)
     {
         if (closing) return;
@@ -445,6 +778,8 @@ public partial class MainWindow : Window
         await Act(async () =>
         {
             if (!await ConfirmStop()) return;
+            SaveWindowPlacement();
+            transcriptWheelTimer.Stop();
             timer.Stop(); await Shutdown(); closing = true;
             _ = Dispatcher.BeginInvoke(Close);
         });
@@ -458,19 +793,47 @@ public partial class MainWindow : Window
         await Act(async () =>
         {
             var running = relay;
-            CertificateStatus.Text = running.Services.GetRequiredService<PeerCertificates>().Status;
+            var host = running.Services.GetRequiredService<HostSettings>();
+            var clientRelay = running.Services.GetRequiredService<RelayRemoteHostService>();
+            var isRelayClient = host.Relay.ConnectsUpstream;
+            var canPair = isRelayClient ? clientRelay.SupportsPhonePairing &&
+                host.Relay.UpstreamUrl.StartsWith("wss://", StringComparison.Ordinal) : host.UseHttps;
+            CertificateStatus.Text = isRelayClient
+                ? clientRelay.Status != RelayConnectionStatus.Connected ? "Connect to the relay to pair a phone."
+                    : !clientRelay.SupportsPhonePairing ? "Update the relay node to enable phone pairing."
+                    : !canPair ? "Set up HTTPS on the relay node and replace this desktop’s enrollment."
+                    : "Scan this QR using Add server in PocketAgent on Android."
+                : running.Services.GetRequiredService<PeerCertificates>().Status;
+            DirectPairingPanel.Visibility = isRelayClient && !canPair ? Visibility.Collapsed : Visibility.Visible;
             var sessions = await Conversations.List();
             if (relay != running) return;
+            codexIdle = !sessions.Any(session => PocketAgent.Conversations.IsActiveStatus(session.Status));
+            UpdateCodexSwitch();
             var usage = await running.Services.GetRequiredService<ProviderUsage>().Check();
-            UsageDisplay.Text = $"5hr: {UsageText(usage.FiveHour, true)} | weekly: {UsageText(usage.Weekly, false)}";
-            UsageDisplay.ToolTip = $"Five-hour reset: {usage.FiveHour?.ResetsAt?.LocalDateTime.ToString("g") ?? "unavailable"}\nWeekly reset: {usage.Weekly?.ResetsAt?.LocalDateTime.ToString("g") ?? "unavailable"}";
+            if (relay != running) return;
+            UsageDisplay.Text = usage.Available
+                ? $"5hr: {UsageText(usage.FiveHour, true)} | weekly: {UsageText(usage.Weekly, false)}"
+                : usage.UnavailableReason ?? "Usage limits unavailable.";
+            UsageDisplay.ToolTip = usage.Available
+                ? $"Five-hour reset: {usage.FiveHour?.ResetsAt?.LocalDateTime.ToString("g") ?? "unavailable"}\nWeekly reset: {usage.Weekly?.ResetsAt?.LocalDateTime.ToString("g") ?? "unavailable"}"
+                : usage.UnavailableReason ?? "Usage limits are unavailable.";
             var signature = JsonSerializer.Serialize(sessions);
             if (selected is not null && !sessions.Any(session => session.Id == selected))
             {
-                selected = null; conversation = null; rendered = "";
+                selected = null; conversation = null; rendered = ""; renderedConversation = null; JumpToLatestButton.Visibility = Visibility.Collapsed;
                 ConversationPanel.IsEnabled = false; ConversationActions.IsEnabled = false; InterruptButton.Visibility = Visibility.Hidden; ConversationLocation.Text = ""; ConversationMeta.Text = "No active conversation"; Transcript.Children.Clear(); ScheduledSummaryButton.Visibility = Visibility.Collapsed;
                 settingDraft = true; Composer.Clear(); settingDraft = false;
+                RememberSelectedConversation(null);
             }
+            var hadNoSelection = selected is null;
+            selected ??= RestoreLastSelectedConversation(sessions);
+            if (hadNoSelection && selected is not null)
+            {
+                RememberSelectedConversation(selected);
+                DesktopDiagnostics.Log($"conversation selection restored sessions={sessions.Length}");
+            }
+            else if (sessionSignature.Length == 0)
+                DesktopDiagnostics.Log($"conversation sessions loaded count={sessions.Length} selected={selected is not null}");
             if (signature != sessionSignature)
             {
                 changingList = true;
@@ -479,13 +842,14 @@ public partial class MainWindow : Window
                 changingList = false; sessionSignature = signature;
             }
             var code = running.Services.GetRequiredService<PairingCode>().Current;
-            PairingDisplay.Text = code.Consumed ? "Pairing used — generate a new QR" : code.ExpiresAt <= DateTimeOffset.UtcNow ? "Pairing expired — generate a new QR" : settings.Host.UseHttps ? "Scan or copy to pair" : "Set up HTTPS to pair a phone";
-            PairingExpiry.Text = $"Single use · expires {code.ExpiresAt.LocalDateTime:t}";
+            PairingDisplay.Text = !canPair ? isRelayClient ? "" : "Set up HTTPS to pair a phone" :
+                code.Consumed ? "Pairing used — generate a new QR" : code.ExpiresAt <= DateTimeOffset.UtcNow ? "Pairing expired — generate a new QR" : "Scan or copy to pair";
+            PairingExpiry.Text = canPair ? $"Single use · expires {code.ExpiresAt.LocalDateTime:t}" : "";
             var pairing = running.Services.GetRequiredService<PairingCode>();
-            if (code.Consumed || code.ExpiresAt <= DateTimeOffset.UtcNow) { PairingQr.Source = null; qrRendered = ""; }
-            else if (settings.Host.UseHttps)
+            if (!canPair || code.Consumed || code.ExpiresAt <= DateTimeOffset.UtcNow) { PairingQr.Source = null; qrRendered = ""; }
+            else
             {
-                var payload = PeerCertificates.PairingPayload(settings.Host, pairing.Ticket);
+                var payload = isRelayClient ? GetRelayPhonePairingPayload() : PeerCertificates.PairingPayload(host, pairing.Ticket);
                 if (payload != qrRendered)
                 {
                     using var data = QRCoder.QRCodeGenerator.GenerateQrCode(payload, QRCoder.QRCodeGenerator.ECCLevel.M);
@@ -514,21 +878,17 @@ public partial class MainWindow : Window
             ConversationActions.IsEnabled = true;
             ServerNameDisplay.Text = snapshot.HostName;
             ConversationLocation.Text = snapshot.WorkingDirectory;
-            var effectiveModel = snapshot.Model ?? providerModel;
-            var modelLabel = effectiveModel is null ? "Codex settings" : effectiveModel;
-            var reasoningLabel = snapshot.ReasoningEffort ?? "model default";
+            var modelLabel = snapshot.Model ?? "Unavailable";
+            var reasoningLabel = snapshot.ReasoningEffort is { } effort ? ReasoningLabel(effort) : "Unavailable";
             ModelButton.ToolTip = $"Model: {modelLabel}\nReasoning: {reasoningLabel}";
-            PinButton.Content = snapshot.Pinned ? "★" : "☆";
-            PinButton.ToolTip = snapshot.Pinned ? "Unpin conversation" : "Pin conversation";
-            AutomationProperties.SetName(PinButton, snapshot.Pinned ? "Unpin conversation" : "Pin conversation");
             ModelButton.IsEnabled = snapshot.ActiveTurnId is null && snapshot.Status is not ("starting" or "uncertain" or "disconnected") && !sending;
+            ResetConversationButton.IsEnabled = ModelButton.IsEnabled;
             ConversationMeta.Text = FormatConversationMeta(snapshot);
             ConversationMetaSurface.BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(snapshot.ActiveTurnId is null ? "#47604B" : "#A7BAA7"));
             InterruptButton.IsEnabled = snapshot.ActiveTurnId is not null;
             InterruptButton.Visibility = snapshot.ActiveTurnId is null ? Visibility.Hidden : Visibility.Visible;
             SendButton.Content = "Send";
-            SendButton.IsEnabled = !sending && snapshot.Status is not ("starting" or "uncertain" or "disconnected");
-            ScheduleButton.IsEnabled = SendButton.IsEnabled && !string.IsNullOrWhiteSpace(Composer.Text);
+            RefreshComposerAttachment();
             UpdateScheduledSummary(snapshot.Id);
             var content = JsonSerializer.Serialize(new { snapshot.Items, snapshot.Requests, snapshot.Error });
             if (content != rendered) { RenderTranscript(snapshot); rendered = content; }
@@ -564,46 +924,25 @@ public partial class MainWindow : Window
     private void UpdateElapsedDisplay()
     {
         if (conversation is null) return;
-        var work = conversation.ActiveTurnStartedAt is { } start ? $" · {Elapsed((long)(DateTimeOffset.UtcNow - start).TotalMilliseconds)}" :
-            conversation.LastWorkDurationMs is { } duration ? $" · worked {Elapsed(duration)}" : "";
         ConversationMeta.Text = FormatConversationMeta(conversation);
-    }
-
-    private void UpdateElapsedDisplayLegacy()
-    {
-        if (conversation is null) return;
-        var work = conversation.ActiveTurnStartedAt is { } start ? $" · {Elapsed((long)(DateTimeOffset.UtcNow - start).TotalMilliseconds)}" : conversation.LastWorkDurationMs is { } duration ? $" · worked {Elapsed(duration)}" : "";
-        var policy = conversation.SandboxMode is null ? $"{CodexPermissions.Label(conversation.PermissionMode)} selected · provider policy checked on start/resume" : $"Provider: {conversation.SandboxMode} · approvals: {conversation.ApprovalPolicy ?? "not reported"}";
-            var effectiveModel = conversation.Model ?? providerModel;
-            var modelLabel = effectiveModel is null ? "Codex settings" : effectiveModel;
-            var reasoningLabel = conversation.ReasoningEffort ?? "model default";
-            ConversationMeta.Text = $"{conversation.Status}{work} · model {modelLabel} · reasoning {reasoningLabel} · {policy}";
     }
 
     private string FormatConversationMeta(ConversationSnapshot snapshot)
     {
-        var work = snapshot.ActiveTurnStartedAt is { } start ? $" · {Elapsed((long)(DateTimeOffset.UtcNow - start).TotalMilliseconds)}" :
-            snapshot.LastWorkDurationMs is { } duration ? $" · worked {Elapsed(duration)}" : "";
+        var work = snapshot.ActiveTurnStartedAt is { } start ? $" - {Elapsed((long)(DateTimeOffset.UtcNow - start).TotalMilliseconds)}" :
+            snapshot.LastWorkDurationMs is { } duration ? $" - worked {Elapsed(duration)}" : "";
         var status = string.IsNullOrWhiteSpace(snapshot.Status) ? "idle" : snapshot.Status;
-        return $"{status}{work}";
+        var modelLabel = snapshot.Model ?? "Unavailable";
+        var reasoningLabel = snapshot.ReasoningEffort is { } effort ? ReasoningLabel(effort) : "Unavailable";
+        return $"{status}{work} - {modelLabel} {reasoningLabel}";
     }
 
-    private string FormatConversationMetaLegacy(ConversationSnapshot snapshot)
-    {
-        var work = snapshot.ActiveTurnStartedAt is { } start ? $" · {Elapsed((long)(DateTimeOffset.UtcNow - start).TotalMilliseconds)}" :
-            snapshot.LastWorkDurationMs is { } duration ? $" · worked {Elapsed(duration)}" : "";
-        var policy = snapshot.SandboxMode is null ? $"{CodexPermissions.Label(snapshot.PermissionMode)} selected · provider policy checked on start/resume" :
-            $"Provider: {snapshot.SandboxMode} · approvals: {snapshot.ApprovalPolicy ?? "not reported"}";
-        var modelLabel = snapshot.Model ?? providerModel ?? "Codex settings";
-        var reasoningLabel = snapshot.ReasoningEffort ?? "model default";
-        return $"{snapshot.Status}{work} · model {modelLabel} · reasoning {reasoningLabel} · {policy}";
-    }
 
     private void RenderDevices()
     {
         DeviceList.Children.Clear();
         var store = relay!.Services.GetRequiredService<LocalStore>();
-        DeviceAccessStatus.Text = "Manage conversation access from the Access action beside the selected session. Revoke device removes the device entirely.";
+        DeviceAccessStatus.Text = "Open Edit conversation to manage device access. Revoke device removes the device entirely.";
         foreach (var device in store.Devices())
         {
             var row = new DockPanel { Margin = new Thickness(0, 5, 0, 5) };
@@ -613,12 +952,7 @@ public partial class MainWindow : Window
             DeviceList.Children.Add(row);
         }
     }
-    private async void ManageSelectedAccess(object sender, RoutedEventArgs e)
-    {
-        if (selected is null || conversation is null || relay is null) return;
-        await Act(() => ShowConversationAccess(selected, conversation.Title));
-    }
-    private async Task ShowConversationAccess(string conversationId, string title)
+    private Task ShowConversationAccess(string conversationId, string title, Window owner)
     {
         var store = relay!.Services.GetRequiredService<LocalStore>();
         var devices = store.Devices();
@@ -641,7 +975,7 @@ public partial class MainWindow : Window
             panel.Children.Add(new TextBlock { Text = "No paired devices yet. Pair a device from the Devices page first.", Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#A7BAA7")), TextWrapping = TextWrapping.Wrap });
         var save = new Button { Content = "Done", IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
         panel.Children.Add(save);
-        var dialog = new Window { Title = $"Conversation access - {title}", Owner = this, Content = new ScrollViewer { Content = panel }, Width = 520, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var dialog = new Window { Title = $"Conversation access - {title}", Owner = owner, Content = new ScrollViewer { Content = panel }, Width = 520, MaxHeight = owner.Owner?.ActualHeight ?? ActualHeight, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         save.Click += async (_, _) =>
         {
             foreach (var (device, check) in checks)
@@ -656,32 +990,68 @@ public partial class MainWindow : Window
             dialog.DialogResult = true;
         };
         dialog.ShowDialog();
+        return Task.CompletedTask;
     }
     private async void SessionSelected(object sender, SelectionChangedEventArgs e)
     {
         if (changingList || SessionList.SelectedItem is not SessionEntry entry) return;
         selected = entry.Id; conversation = null; rendered = ""; InterruptButton.Visibility = Visibility.Hidden; ConversationMeta.Text = "Loading conversation..."; historyCursors.Remove(selected); olderHistory.Remove(selected);
+        RememberSelectedConversation(selected);
         settingDraft = true; Composer.Text = drafts.GetValueOrDefault(selected, ""); settingDraft = false;
+        RefreshComposerAttachment();
         await Refresh();
     }
 
     private async void TranscriptScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (loadingHistory || selected is null || conversation?.HistoryBefore is null || TranscriptScroll.ScrollableHeight <= 0 || e.VerticalChange >= 0 || TranscriptScroll.VerticalOffset > 24) return;
+        if (!ReferenceEquals(e.OriginalSource, TranscriptScroll)) return;
+        if (e.ViewportHeightChange != 0)
+            foreach (var row in Transcript.Children.OfType<Button>())
+                if (row.Tag is TextBlock && row.Content is StackPanel panel && panel.Children[0] is Image preview)
+                    preview.MaxHeight = PreviewHeight;
+        var nearLatest = TranscriptScroll.ScrollableHeight - TranscriptScroll.VerticalOffset <= 40;
+        if (!transcriptWheelTimer.IsEnabled)
+        {
+            if (e.VerticalChange < 0 && e.ExtentHeightChange == 0 && e.ViewportHeightChange == 0)
+                followingLatest = false;
+            else if (e.VerticalChange > 0 && nearLatest)
+                followingLatest = true;
+        }
+        if (followingLatest && !nearLatest) TranscriptScroll.ScrollToEnd();
+        JumpToLatestButton.Visibility = renderedConversation is not null && !followingLatest && !nearLatest ? Visibility.Visible : Visibility.Collapsed;
+        if (loadingHistory || selected is not { } id || conversation?.HistoryBefore is not { } before ||
+            relay is not { } host || TranscriptScroll.ScrollableHeight <= 0 || e.VerticalChange >= 0 || TranscriptScroll.VerticalOffset > 24) return;
         loadingHistory = true;
         var previousExtent = TranscriptScroll.ExtentHeight;
         var previousOffset = TranscriptScroll.VerticalOffset;
         try
         {
-            var page = await Conversations.History(selected, conversation.HistoryBefore, 50);
-            if (!olderHistory.TryGetValue(selected, out var items)) olderHistory[selected] = items = [];
+            var page = await Conversations.History(id, before, 50);
+            if (selected != id || relay != host || conversation is null) return;
+            if (!olderHistory.TryGetValue(id, out var items)) olderHistory[id] = items = [];
             var known = items.Select(item => item.Id).Concat(conversation.Items.Select(item => item.Id)).ToHashSet(StringComparer.Ordinal);
             items.InsertRange(0, page.Items.Where(item => known.Add(item.Id)));
-            historyCursors[selected] = page.Before;
+            historyCursors[id] = page.Before;
             await Refresh();
-            _ = Dispatcher.BeginInvoke(() => TranscriptScroll.ScrollToVerticalOffset(previousOffset + (TranscriptScroll.ExtentHeight - previousExtent)), DispatcherPriority.Loaded);
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (selected == id && !followingLatest)
+                {
+                    transcriptWheelTimer.Stop();
+                    TranscriptScroll.ScrollToVerticalOffset(Math.Max(0, previousOffset + TranscriptScroll.ExtentHeight - previousExtent));
+                }
+            }, DispatcherPriority.Loaded);
         }
+        catch (Exception) { ErrorDisplay.Text = "Earlier messages could not be loaded. Scroll up again to retry."; }
         finally { loadingHistory = false; }
+    }
+
+    private void JumpToLatest(object sender, RoutedEventArgs e)
+    {
+        transcriptWheelTimer.Stop();
+        followingLatest = true;
+        TranscriptScroll.ScrollToEnd();
+        JumpToLatestButton.Visibility = Visibility.Collapsed;
     }
     private async void NewConversation(object sender, RoutedEventArgs e) => await Act(async () =>
     {
@@ -699,69 +1069,66 @@ public partial class MainWindow : Window
         var dialog = new Window { Title = "New conversation", Owner = this, Content = panel, Width = 560, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         create.Click += (_, _) => dialog.DialogResult = true;
         if (dialog.ShowDialog() != true) return;
-        var created = await Conversations.Create("", directory.Text, ((ModelChoice)choices.SelectedItem).Model); selected = created.Id; conversation = created; rendered = "";
+        var created = await Conversations.Create("", directory.Text, ((ModelChoice)choices.SelectedItem).Model); selected = created.Id; RememberSelectedConversation(selected); conversation = created; rendered = "";
         settingDraft = true; Composer.Text = ""; settingDraft = false;
         await Refresh(); Composer.Focus();
     });
     private sealed record ModelChoice(string? Model, string DisplayName);
     private async void ChangeModel(object sender, RoutedEventArgs e) => await Act(async () =>
     {
-        if (relay is null || conversation is null) return;
-        var id = conversation.Id;
+        if (relay is null || conversation is not { } current) return;
+        var service = Conversations;
         var models = await relay.Services.GetRequiredService<ProviderDiagnostics>().Models();
-        var search = new TextBox { ToolTip = "Search by model name or ID", Margin = new Thickness(16, 8, 16, 4) };
-        var choices = new ListBox
-        {
-            Margin = new Thickness(16, 4, 16, 8),
-            Height = 260,
-            BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#47604B")),
-            ItemTemplate = (DataTemplate)FindResource("ModelOptionTemplate")
-        };
-        var selectedModelId = conversation.Model;
-        choices.ItemsSource = models;
-        choices.SelectedItem = models.FirstOrDefault(model => model.Model == selectedModelId);
-        var effort = new ComboBox { Margin = new Thickness(16, 4, 16, 8), MinHeight = 38 };
-        void RefreshEffortChoices()
-        {
-            var selected = choices.SelectedItem as ModelOption;
-            var options = new[] { new EffortChoice(null, "Use model default") }.Concat((selected?.SupportedReasoningEfforts ?? []).Select(value => new EffortChoice(value, ReasoningLabel(value)))).ToArray();
-            effort.ItemsSource = options;
-            effort.DisplayMemberPath = "Label";
-            effort.SelectedIndex = Array.FindIndex(options, option => string.Equals(option.Value, conversation.ReasoningEffort, StringComparison.OrdinalIgnoreCase));
-            if (effort.SelectedIndex < 0) effort.SelectedIndex = 0;
-        }
-        choices.SelectionChanged += (_, _) =>
-        {
-            if (choices.SelectedItem is ModelOption selected) selectedModelId = selected.Model;
-            RefreshEffortChoices();
-        };
-        search.TextChanged += (_, _) =>
-        {
-            var query = search.Text.Trim();
-            choices.ItemsSource = string.IsNullOrWhiteSpace(query)
-                ? models
-                : models.Where(model => model.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) || model.Model.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
-            choices.SelectedItem = models.FirstOrDefault(model => model.Model == selectedModelId && (string.IsNullOrWhiteSpace(query) || model.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) || model.Model.Contains(query, StringComparison.OrdinalIgnoreCase)));
-        };
-        RefreshEffortChoices();
-        var save = new Button { Content = "Use selected model", Margin = new Thickness(16), IsDefault = true };
-        var panel = new StackPanel();
-        panel.Children.Add(new TextBlock { Text = "Choose the model for future messages and scheduled work.", Margin = new Thickness(16, 16, 16, 4) });
-        panel.Children.Add(new TextBlock { Text = "Search models", Margin = new Thickness(16, 8, 16, 0) });
-        panel.Children.Add(search);
-        panel.Children.Add(choices);
-        panel.Children.Add(new TextBlock { Text = "Reasoning", Margin = new Thickness(16, 4, 16, 0) });
-        panel.Children.Add(effort);
-        panel.Children.Add(save);
-        var dialog = new Window { Title = "Choose conversation model", Owner = this, Content = panel, Width = 560, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-        save.Click += (_, _) => { if (choices.SelectedItem is not null) dialog.DialogResult = true; };
+        if (conversation?.Id != current.Id || relay is null || !ReferenceEquals(service, Conversations)) return;
+        if (models.Length == 0) throw new ApiException(502, "Codex did not report any selectable models.");
+
+        var (dialog, choices, effort) = CreateModelEditor(current.Model, current.ReasoningEffort, models);
+        dialog.Owner = this;
         if (dialog.ShowDialog() == true && choices.SelectedItem is ModelOption selected && effort.SelectedItem is EffortChoice selectedEffort)
         {
-            await Conversations.SetModel(id, selected.Model);
-            await Conversations.SetReasoning(id, selectedEffort.Value);
+            if (selected.Model == current.Model && selectedEffort.Value == current.ReasoningEffort) return;
+            await service.SetModelSelection(current.Id, selected.Model, selectedEffort.Value);
             await Refresh();
         }
     });
+
+    private static (Window Dialog, ComboBox Model, ComboBox Effort) CreateModelEditor(string? currentModel, string? currentEffort, ModelOption[] models)
+    {
+        var pickerStyle = (Style)Application.Current.FindResource("ModelPickerStyle");
+        var choices = new ComboBox { Style = pickerStyle, ItemsSource = models, DisplayMemberPath = nameof(ModelOption.DisplayName) };
+        var effort = new ComboBox { Style = pickerStyle, DisplayMemberPath = nameof(EffortChoice.Label) };
+        var save = new Button { Content = "OK", Margin = new Thickness(0, 16, 0, 0), IsDefault = true };
+        System.Windows.Automation.AutomationProperties.SetName(choices, "Model");
+        System.Windows.Automation.AutomationProperties.SetName(effort, "Reasoning");
+
+        void RefreshEffortChoices()
+        {
+            var model = choices.SelectedItem as ModelOption;
+            var preferred = model is null || model.Model == currentModel ? currentEffort : null;
+            var fallback = model?.DefaultReasoningEffort;
+            var options = new[] { preferred, fallback }.Concat(model?.SupportedReasoningEfforts ?? [])
+                .Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select(value => new EffortChoice(value, ReasoningLabel(value!))).ToArray();
+            effort.ItemsSource = string.IsNullOrWhiteSpace(preferred) && string.IsNullOrWhiteSpace(fallback)
+                ? new[] { new EffortChoice(null, "Unavailable") }.Concat(options).ToArray() : options;
+            effort.SelectedIndex = 0;
+            effort.IsEnabled = model is not null && options.Length > 0;
+            save.IsEnabled = model is not null;
+        }
+
+        choices.SelectedItem = models.FirstOrDefault(model => model.Model == currentModel);
+        choices.SelectionChanged += (_, _) => RefreshEffortChoices();
+        RefreshEffortChoices();
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        panel.Children.Add(new TextBlock { Text = choices.SelectedItem is null ? "Model (current: " + (currentModel ?? "Unavailable") + ")" : "Model", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 5) });
+        panel.Children.Add(choices);
+        panel.Children.Add(new TextBlock { Text = "Reasoning", Margin = new Thickness(0, 12, 0, 5) });
+        panel.Children.Add(effort);
+        panel.Children.Add(save);
+        var dialog = new Window { Title = "Model and reasoning", Content = panel, Width = 460, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        save.Click += (_, _) => dialog.DialogResult = true;
+        return (dialog, choices, effort);
+    }
     private static string ReasoningLabel(string value) => value.ToLowerInvariant() switch
     {
         "xhigh" => "Extra high",
@@ -778,11 +1145,19 @@ public partial class MainWindow : Window
         if (AppDialogs.Show(this, "Archive this conversation and cancel its pending scheduled messages? You can restore it from Archived.", "Archive conversation", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
         await Conversations.Archive(id, true); await Refresh();
     });
-    private async void TogglePinned(object sender, RoutedEventArgs e) => await Act(async () =>
+    private async void ResetConversation(object sender, RoutedEventArgs e) => await Act(async () =>
     {
-        if (conversation is null) return;
-        await Conversations.SetPinned(conversation.Id, !conversation.Pinned);
+        if (relay is null || conversation is not { } current) return;
+        if (AppDialogs.Show(this, "Start a fresh conversation with the same name, folder, model, and reasoning? The current conversation will be archived and remain available in Archived History.", "Reset conversation", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+        var replacement = await Conversations.Reset(current.Id);
+        selected = replacement.Id;
+        RememberSelectedConversation(selected);
+        conversation = replacement;
+        rendered = "";
+        settingDraft = true; Composer.Clear(); settingDraft = false;
+        RefreshComposerAttachment();
         await Refresh();
+        Composer.Focus();
     });
     private async void ShowArchived(object sender, RoutedEventArgs e) => await Act(async () =>
     {
@@ -798,29 +1173,55 @@ public partial class MainWindow : Window
     private void DraftChanged(object sender, TextChangedEventArgs e)
     {
         if (!settingDraft && selected is not null) drafts[selected] = Composer.Text;
-        ScheduleButton.IsEnabled = conversation is not null && SendButton.IsEnabled && !string.IsNullOrWhiteSpace(Composer.Text);
+        RefreshComposerActions();
     }
     private async void SendMessage(object sender, RoutedEventArgs e) => await Submit();
     private async void ComposerKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) { e.Handled = true; await Submit(); }
+        if (e.Key is (Key.Up or Key.Down) && MoveComposerCaretToBoundary(Composer, e.Key)) { e.Handled = true; return; }
+        if (e.Key != Key.Enter) return;
+        var modifiers = Keyboard.Modifiers;
+        if (ShouldSendWithEnter(settings.ComposerSend, modifiers))
+        {
+            e.Handled = true;
+            if (!e.IsRepeat) await Submit();
+        }
+        else if (modifiers is ModifierKeys.Shift or ModifierKeys.Control)
+        {
+            e.Handled = true;
+            var caret = Composer.SelectionStart + Environment.NewLine.Length;
+            Composer.SelectedText = Environment.NewLine;
+            Composer.Select(caret, 0);
+        }
+    }
+    private static bool MoveComposerCaretToBoundary(TextBox composer, Key key)
+    {
+        if (key is not (Key.Up or Key.Down) || Keyboard.Modifiers != ModifierKeys.None || composer.LineCount == 0) return false;
+        var line = composer.GetLineIndexFromCharacterIndex(composer.CaretIndex);
+        var target = key == Key.Up ? 0 : composer.LineCount - 1;
+        if ((key == Key.Up && line != 0) || (key == Key.Down && line != composer.LineCount - 1)) return false;
+        var start = composer.GetCharacterIndexFromLineIndex(target);
+        composer.CaretIndex = key == Key.Up ? start : start + composer.GetLineLength(target);
+        return true;
     }
     private async Task Submit()
     {
-        if (sending || relay is null || conversation is null || string.IsNullOrWhiteSpace(Composer.Text)) return;
+        if (relay is null || conversation is null || !SendButton.IsEnabled) return;
         var id = conversation.Id; var expectedTurn = conversation.ActiveTurnId; var text = Composer.Text;
+        var image = composerImages.GetValueOrDefault(id);
         var clientMessageId = Guid.NewGuid().ToString("N");
-        var optimistic = new DisplayItem($"local-{clientMessageId}", "userMessage", text, "", "pending", DateTimeOffset.UtcNow, clientMessageId);
+        var optimistic = new DisplayItem($"local-{clientMessageId}", "userMessage", text, "", "pending", DateTimeOffset.UtcNow, clientMessageId,
+            image is null ? null : [new("draft-image", MessageImage.DataUrl(image.Png), "Pasted image", "image/png")]);
         if (!optimisticItems.TryGetValue(id, out var pending)) optimisticItems[id] = pending = [];
         pending.Add(optimistic);
         conversation = conversation with { Items = conversation.Items.Append(optimistic).ToArray() };
         rendered = "";
         RenderTranscript(conversation);
-        sending = true; SendButton.IsEnabled = false;
+        sending = true; RefreshComposerActions();
         var accepted = false;
         await Act(async () =>
         {
-            var receipt = await relay.Services.GetRequiredService<ScheduledMessages>().Send(id, text, expectedTurn, null, clientMessageId);
+            var receipt = await relay.Services.GetRequiredService<ScheduledMessages>().Send(id, text, expectedTurn, null, clientMessageId, image?.Png);
             accepted = receipt.DeliveryStatus is "accepted" or "queued";
             if (accepted && optimisticItems.TryGetValue(id, out var acknowledged))
             {
@@ -833,32 +1234,66 @@ public partial class MainWindow : Window
             {
                 if (drafts.GetValueOrDefault(id) == text) drafts[id] = "";
                 if (selected == id && Composer.Text == text) Composer.Clear();
+                if (image is not null && ReferenceEquals(composerImages.GetValueOrDefault(id), image)) composerImages.Remove(id);
+                RefreshComposerAttachment();
             }
         });
         if (!accepted && optimisticItems.TryGetValue(id, out var failed)) failed.Remove(optimistic);
-        sending = false; await Refresh();
+        sending = false; RefreshComposerActions(); await Refresh();
     }
     private async void InterruptWork(object sender, RoutedEventArgs e) => await Act(async () =>
     {
         if (relay is not null && selected is not null) await Conversations.Interrupt(selected);
         await Refresh();
     });
-    private async void RenameConversation(object sender, RoutedEventArgs e)
+    private async void EditConversation(object sender, RoutedEventArgs e)
     {
-        if (conversation is null) return;
-        var id = conversation.Id;
-        var input = new TextBox { Text = conversation.Title, MaxLength = 100, Margin = new Thickness(16) };
-        var save = new Button { Content = "Save name", Margin = new Thickness(16) };
-        var panel = new StackPanel(); panel.Children.Add(input); panel.Children.Add(save);
-        var dialog = new Window { Title = "Rename conversation", Owner = this, Content = panel, Width = 440, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        if (conversation is not { } current || relay is null) return;
+        var (dialog, input, pinned) = CreateConversationEditor(current);
+        if (dialog.ShowDialog() == true) await Act(async () =>
+        {
+            if (input.Text.Trim() != current.Title) await Conversations.Rename(current.Id, input.Text);
+            if ((pinned.IsChecked == true) != current.Pinned) await Conversations.SetPinned(current.Id, pinned.IsChecked == true);
+            await Refresh();
+        });
+    }
+
+    private (Window Dialog, TextBox Name, CheckBox Pinned) CreateConversationEditor(ConversationSnapshot current)
+    {
+        var input = new TextBox { Text = current.Title, MaxLength = 100 };
+        AutomationProperties.SetName(input, "Conversation name");
+        var pinned = new CheckBox { Content = "Pin conversation", IsChecked = current.Pinned, Margin = new Thickness(0, 0, 0, 12) };
+        var access = new Button { Content = "Manage device access", HorizontalAlignment = HorizontalAlignment.Left };
+        var save = new Button { Content = "Save", IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right };
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        panel.Children.Add(new TextBlock { Text = "Conversation name" });
+        panel.Children.Add(input);
+        panel.Children.Add(pinned);
+        panel.Children.Add(access);
+        panel.Children.Add(save);
+        var dialog = new Window { Title = "Edit conversation", Owner = this, Content = panel, Width = 440, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        access.Click += async (_, _) => await Act(() => ShowConversationAccess(current.Id, current.Title, dialog));
         save.Click += (_, _) => dialog.DialogResult = true;
-        if (dialog.ShowDialog() == true) await Act(async () => { await Conversations.Rename(id, input.Text); await Refresh(); });
+        return (dialog, input, pinned);
     }
 
     private void RenderTranscript(ConversationSnapshot snapshot)
     {
-        if (TryPatchRenderedRows(snapshot)) return;
-        var atBottom = TranscriptScroll.ScrollableHeight - TranscriptScroll.VerticalOffset < 60;
+        if (renderedConversation != snapshot.Id)
+        {
+            transcriptWheelTimer.Stop();
+            renderedConversation = snapshot.Id;
+            followingLatest = true;
+            JumpToLatestButton.Visibility = Visibility.Collapsed;
+            expandedWorkItems.Clear();
+            imagePreviews.Clear();
+            renderedRowState.Clear();
+        }
+        if (TryPatchRenderedRows(snapshot))
+        {
+            if (followingLatest) TranscriptScroll.ScrollToEnd();
+            return;
+        }
         Transcript.Children.Clear();
         renderedRows.Clear();
         renderedRowState.Clear();
@@ -874,124 +1309,239 @@ public partial class MainWindow : Window
             Transcript.Children.Add(new TextBlock { Text = "Earlier messages are hidden in this view to keep the desktop responsive. They remain in the conversation history.", Foreground = Brushes.DarkSeaGreen, Margin = new Thickness(12, 8, 12, 12) });
 
         string? lastMinute = null;
-        foreach (var item in snapshot.Items.Skip(start))
+        for (var index = start; index < snapshot.Items.Length; index++)
         {
+            var item = snapshot.Items[index];
             if (item.Type is "userMessage" or "agentMessage" && item.Timestamp is { } timestamp)
             {
                 var minute = timestamp.LocalDateTime.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
                 if (minute != lastMinute) Transcript.Children.Add(new TextBlock { Text = timestamp.LocalDateTime.ToString("t"), FontSize = 11, Foreground = Brushes.DarkSeaGreen, Margin = new Thickness(8, 5, 0, 5) });
                 lastMinute = minute;
             }
-            var content = new TextBlock { Text = item.Type is "userMessage" or "agentMessage" ? item.Text : $"{item.Type} · {item.Status}\n{item.Detail}", Margin = new Thickness(12), TextWrapping = TextWrapping.Wrap };
             if (item.Type is not "userMessage" and not "agentMessage")
             {
-                renderedRowState[item.Id] = (item.Type, item.Text, item.Detail, item.Status);
-                RenderWorkItem(item);
+                renderedRowState[item.Id] = item;
+                if (item.Images is { Length: > 0 } images)
+                {
+                    foreach (var image in images) RenderImage(item, image, snapshot);
+                }
+                else if (item.Type.Contains("image", StringComparison.OrdinalIgnoreCase) || item.Type.Contains("screenshot", StringComparison.OrdinalIgnoreCase))
+                    Transcript.Children.Add(new TextBlock { Text = "Image unavailable. The agent did not provide an image source.", Margin = new Thickness(8, 4, 8, 8) });
+                else if (RoutineActivity(item) is { } action)
+                {
+                    var end = index + 1;
+                    while (end < snapshot.Items.Length && RoutineActivity(snapshot.Items[end]) == action) end++;
+                    var group = snapshot.Items[index..end];
+                    foreach (var member in group) renderedRowState[member.Id] = member;
+                    RenderActivityGroup(group, action);
+                    index = end - 1;
+                }
+                else RenderWorkItem(item, Transcript);
                 continue;
             }
-            renderedRows[item.Id] = content;
-            renderedRowState[item.Id] = (item.Type, item.Text, item.Detail, item.Status);
-            if (item.Type == "agentMessage") { content.Margin = new Thickness(8, 8, 8, 18); Transcript.Children.Add(content); }
-            else Transcript.Children.Add(new Border { Child = content, Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(item.Type == "userMessage" ? "#2A3B2D" : "#19271F")), CornerRadius = new CornerRadius(8), HorizontalAlignment = item.Type == "userMessage" ? HorizontalAlignment.Right : HorizontalAlignment.Stretch, MaxWidth = item.Type == "userMessage" ? 760 : double.PositiveInfinity, Margin = new Thickness(0, 0, 0, 10) });
-            foreach (var image in item.Images ?? []) RenderImage(item, image);
+            renderedRowState[item.Id] = item;
+            if (item.Type == "agentMessage")
+            {
+                var content = new StackPanel { Margin = new Thickness(8, 8, 8, 12) };
+                TranscriptMarkdown.Render(content, item.Text);
+                renderedRows[item.Id] = content;
+                Transcript.Children.Add(content);
+            }
+            else
+            {
+                var content = TranscriptMarkdown.ReadOnlyText(item.Text);
+                content.Margin = new Thickness(12);
+                renderedRows[item.Id] = content;
+                if (item.Images is not { Length: > 0 } || !string.IsNullOrWhiteSpace(item.Text))
+                    Transcript.Children.Add(new Border { Child = content, Background = Brushes.Transparent, CornerRadius = new CornerRadius(8), HorizontalAlignment = HorizontalAlignment.Right, MaxWidth = 760, Margin = new Thickness(0, 0, 0, 10) });
+            }
+            foreach (var image in item.Images ?? []) RenderImage(item, image, snapshot);
         }
-        if (snapshot.Error is not null) Transcript.Children.Add(new TextBlock { Text = snapshot.Error, Foreground = Brushes.Salmon, Margin = new Thickness(12) });
+        if (snapshot.Error is not null)
+        {
+            var error = TranscriptMarkdown.ReadOnlyText(snapshot.Error, Brushes.Salmon);
+            error.Tag = "transcript-notice";
+            error.Margin = new Thickness(12);
+            Transcript.Children.Add(error);
+        }
         foreach (var request in snapshot.Requests) RenderRequest(snapshot.Id, request);
-        if (atBottom) TranscriptScroll.ScrollToEnd();
+        if (followingLatest) TranscriptScroll.ScrollToEnd();
     }
 
     private bool TryPatchRenderedRows(ConversationSnapshot snapshot)
     {
-        if (renderedRowState.Count == 0 || snapshot.Requests.Length > 0) return false;
-        if (snapshot.Items.Any(item => item.Images is { Length: > 0 })) return false;
+        if (renderedRowState.Count == 0 || snapshot.Requests.Length > 0 || snapshot.Error is not null ||
+            Transcript.Children.OfType<FrameworkElement>().Any(element => Equals(element.Tag, "transcript-notice"))) return false;
         var visible = snapshot.Items.Length > MaxRenderedItems ? snapshot.Items[^MaxRenderedItems..] : snapshot.Items;
-        if (visible.Length != renderedRowState.Count || visible.Any(item => !renderedRowState.ContainsKey(item.Id))) return false;
+        if (!visible.Select(item => item.Id).SequenceEqual(renderedRowState.Keys) ||
+            visible.Sum(item => (long)item.Text.Length + item.Detail.Length) > MaxRenderedCharacters) return false;
         foreach (var item in visible)
         {
+            var previous = renderedRowState[item.Id];
+            if (previous.Type != item.Type || previous.Timestamp != item.Timestamp ||
+                !(previous.Images ?? []).SequenceEqual(item.Images ?? [])) return false;
             if (item.Type is not ("userMessage" or "agentMessage"))
             {
-                var previous = renderedRowState[item.Id];
                 if (previous.Detail != item.Detail || previous.Status != item.Status || previous.Text != item.Text) return false;
                 continue;
             }
-            renderedRows[item.Id].Text = item.Text;
-            renderedRowState[item.Id] = (item.Type, item.Text, item.Detail, item.Status);
+            if (previous.Text != item.Text)
+            {
+                if (item.Type == "userMessage" && item.Images is { Length: > 0 } &&
+                    string.IsNullOrWhiteSpace(previous.Text) != string.IsNullOrWhiteSpace(item.Text)) return false;
+                if (renderedRows[item.Id] is TextBox text) text.Text = item.Text;
+                else TranscriptMarkdown.Render((StackPanel)renderedRows[item.Id], item.Text);
+            }
+            renderedRowState[item.Id] = item;
         }
         return true;
     }
 
-    private void RenderImage(DisplayItem item, DisplayImage image)
+    private readonly Dictionary<string, Task<BitmapImage>> imagePreviews = [];
+    private readonly SemaphoreSlim previewSlots = new(2);
+    private double PreviewHeight => Math.Clamp(TranscriptScroll.ViewportHeight - 44, 24, 152);
+
+    private void RenderImage(DisplayItem item, DisplayImage image, ConversationSnapshot snapshot)
     {
-        var label = string.IsNullOrWhiteSpace(image.AltText) ? image.Source : image.AltText;
+        var label = ImageLabel(image);
         var imageKey = $"{item.Id}:{image.Source}";
+        var caption = new TextBlock { Text = viewedImages.Contains(imageKey) ? $"Viewed image: {label}" : label, TextWrapping = TextWrapping.Wrap };
+        var thumbnail = new Image { MaxWidth = 240, MaxHeight = PreviewHeight, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed };
+        var content = new StackPanel();
+        content.Children.Add(thumbnail);
+        content.Children.Add(caption);
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Brushes.DarkSeaGreen, Margin = new Thickness(12, 0, 8, 8), Visibility = Visibility.Collapsed };
         var button = new Button
         {
-            Content = viewedImages.Contains(imageKey) ? $"Viewed image: {label}" : $"View image: {label}",
-            ToolTip = image.Source,
+            Content = content,
+            Tag = caption,
+            ToolTip = "Open full image",
             HorizontalAlignment = HorizontalAlignment.Left,
             Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#C1DAA6")),
-            Margin = new Thickness(8, 0, 8, 10)
+            Margin = new Thickness(8, 0, 8, 4)
         };
-        button.Click += async (_, _) => await ShowImage(item, image, imageKey, button, label);
+        AutomationProperties.SetName(button, $"Open image: {label}");
+        button.Click += async (_, _) =>
+        {
+            if (renderedConversation == snapshot.Id) await ShowImage(item, image, imageKey, button, label);
+        };
+        button.Loaded += async (_, _) =>
+        {
+            if (thumbnail.Source is not null || status.Text.Length > 0) return;
+            status.Text = "Loading preview…";
+            status.Visibility = Visibility.Visible;
+            try
+            {
+                if (!imagePreviews.TryGetValue(image.Source, out var pending))
+                {
+                    if (imagePreviews.Count >= 32) imagePreviews.Remove(imagePreviews.Keys.First());
+                    pending = LoadPreview(snapshot, image.Source);
+                    imagePreviews.Add(image.Source, pending);
+                }
+                thumbnail.Source = await pending;
+                thumbnail.Visibility = Visibility.Visible;
+                status.Visibility = Visibility.Collapsed;
+            }
+            catch (Exception exception) { status.Text = $"Preview unavailable. {exception.Message}"; }
+        };
         Transcript.Children.Add(button);
+        Transcript.Children.Add(status);
+    }
+
+    private static string ImageLabel(DisplayImage image)
+    {
+        if (!string.IsNullOrWhiteSpace(image.AltText)) return image.AltText;
+        if (image.Source.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return "Image";
+        var path = Uri.TryCreate(image.Source, UriKind.Absolute, out var uri) ? uri.LocalPath : image.Source;
+        var name = Path.GetFileName(Uri.UnescapeDataString(path));
+        return string.IsNullOrWhiteSpace(name) ? "Image" : name;
+    }
+
+    private async Task<BitmapImage> LoadPreview(ConversationSnapshot snapshot, string source)
+    {
+        var host = relay;
+        await previewSlots.WaitAsync();
+        try
+        {
+            if (renderedConversation != snapshot.Id) throw new InvalidOperationException("Open the image from its conversation.");
+            var bytes = await LoadImageBytes(source, snapshot, host);
+            return await Task.Run(() => DecodeBitmap(bytes, 320));
+        }
+        finally { previewSlots.Release(); }
     }
 
     private async Task ShowImage(DisplayItem item, DisplayImage image, string imageKey, Button trigger, string label)
     {
         try
         {
-            var bytes = await LoadImageBytes(image.Source);
+            var bytes = await LoadImageBytes(image.Source, conversation, relay);
             BitmapImage? bitmap;
-            try { bitmap = DecodeImage(bytes); }
-            catch (InvalidOperationException)
+            try { bitmap = await Task.Run(() => DecodeImage(bytes)); }
+            catch (Exception exception) when (exception is InvalidOperationException or NotSupportedException or FileFormatException or ArgumentException)
             {
                 ShowUnsupportedImage(image, imageKey, trigger, label, bytes);
                 return;
             }
             viewedImages.Add(imageKey);
-            trigger.Content = $"Viewed image: {label}";
-            var panel = new StackPanel { Margin = new Thickness(16) };
-            panel.Children.Add(new TextBlock { Text = $"Viewed image: {label}", Foreground = Brushes.LightGreen, Margin = new Thickness(0, 0, 0, 10) });
-            var viewer = new Image { Source = bitmap, Stretch = Stretch.Uniform, MaxWidth = 1000, MaxHeight = 700 };
-            var dialog = new Window { Title = "Image", Owner = this, Width = 900, Height = 760, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+            SetViewedImageLabel(trigger, label);
+            var panel = new Grid { Margin = new Thickness(16) };
+            panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            panel.RowDefinitions.Add(new RowDefinition());
+            panel.Children.Add(new TextBlock { Text = $"{label} · {bitmap.PixelWidth} × {bitmap.PixelHeight} px", Foreground = Brushes.LightGreen, Margin = new Thickness(0, 0, 0, 10), MaxHeight = 80, TextTrimming = TextTrimming.CharacterEllipsis });
+            var viewer = new Image { Source = bitmap, Stretch = Stretch.Uniform };
+            var dialog = new Window
+            {
+                Title = "Image", Owner = this,
+                Width = Math.Min(900, Math.Min(ActualWidth - 80, SystemParameters.WorkArea.Width)),
+                Height = Math.Min(760, Math.Min(ActualHeight - 80, SystemParameters.WorkArea.Height)),
+                MinWidth = 360, MinHeight = 260,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = panel
+            };
             var expand = new Button { Content = "Expand", Margin = new Thickness(0, 0, 8, 10), Padding = new Thickness(12, 5, 12, 5) };
             expand.Click += (_, _) =>
             {
                 var expanded = dialog.WindowState == WindowState.Maximized;
                 dialog.WindowState = expanded ? WindowState.Normal : WindowState.Maximized;
                 expand.Content = expanded ? "Expand" : "Restore";
-                viewer.MaxWidth = expanded ? 1000 : double.PositiveInfinity;
-                viewer.MaxHeight = expanded ? 700 : double.PositiveInfinity;
             };
             var external = new Button { Content = "Open in external viewer", Margin = new Thickness(0, 0, 8, 10), Padding = new Thickness(12, 5, 12, 5) };
             external.Click += (_, _) => { OpenExternalImage(image, bytes); external.Content = "Opened externally"; };
-            var actions = new StackPanel { Orientation = Orientation.Horizontal };
+            var actions = new WrapPanel();
             actions.Children.Add(expand);
             actions.Children.Add(external);
+            Grid.SetRow(actions, 1);
             panel.Children.Add(actions);
-            panel.Children.Add(new ScrollViewer { Content = viewer, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-            dialog.Content = new ScrollViewer { Content = panel, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            dialog.ShowDialog();
+            Grid.SetRow(viewer, 2);
+            panel.Children.Add(viewer);
+            ShowOwnedImageWindow(dialog);
         }
         catch (Exception exception) { ErrorDisplay.Text = $"Image could not be viewed: {exception.Message}"; }
     }
 
-    private async Task<byte[]> LoadImageBytes(string source)
+    private async Task<byte[]> LoadImageBytes(string source, ConversationSnapshot? snapshot, WebApplication? host)
     {
+        var directory = snapshot?.WorkingDirectory ?? settings.Host.RepositoryPath;
         if (source.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-            return await Task.Run(() => ReadImageBytes(source, conversation?.WorkingDirectory ?? settings.Host.RepositoryPath));
-        if (relay is not null && conversation is not null)
+            return await Task.Run(() => ReadImageBytes(source, directory));
+        if (host is not null && snapshot is not null)
         {
-            var image = await Conversations.ReadImage(conversation.Id, source);
+            var image = await host.Services.GetRequiredService<Conversations>().ReadImage(snapshot.Id, source);
             return image.Bytes;
         }
-        return await Task.Run(() => ReadImageBytes(source, conversation?.WorkingDirectory ?? settings.Host.RepositoryPath));
+        return await Task.Run(() => ReadImageBytes(source, directory));
+    }
+
+    private static void SetViewedImageLabel(Button trigger, string label)
+    {
+        if (trigger.Tag is TextBlock caption) caption.Text = $"Viewed image: {label}";
+        else trigger.Content = $"Viewed image: {label}";
     }
 
     private void ShowUnsupportedImage(DisplayImage image, string imageKey, Button trigger, string label, byte[] bytes)
     {
         viewedImages.Add(imageKey);
-        trigger.Content = $"Viewed image: {label}";
+        SetViewedImageLabel(trigger, label);
         var open = new Button { Content = "Open in external viewer", Margin = new Thickness(0, 10, 0, 0), Padding = new Thickness(12, 5, 12, 5) };
         var dialog = new Window { Title = "Image", Owner = this, Width = 520, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         open.Click += (_, _) => { OpenExternalImage(image, bytes); open.Content = "Opened externally"; };
@@ -1000,7 +1550,27 @@ public partial class MainWindow : Window
         panel.Children.Add(new TextBlock { Text = "This image format is not supported by the embedded desktop preview. Open it in the Windows default viewer.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0) });
         panel.Children.Add(open);
         dialog.Content = panel;
-        dialog.ShowDialog();
+        ShowOwnedImageWindow(dialog);
+    }
+
+    private void ShowOwnedImageWindow(Window viewer)
+    {
+        if (closing || !IsVisible) return;
+        imageViewerWindow?.Close();
+        imageViewerWindow = viewer;
+        void DismissOnOwnerClick(object sender, MouseButtonEventArgs e)
+        {
+            e.Handled = true;
+            viewer.Close();
+        }
+        MouseButtonEventHandler dismiss = DismissOnOwnerClick;
+        AddHandler(Mouse.PreviewMouseDownEvent, dismiss, handledEventsToo: true);
+        viewer.Closed += (_, _) =>
+        {
+            RemoveHandler(Mouse.PreviewMouseDownEvent, dismiss);
+            imageViewerWindow = null;
+        };
+        viewer.Show();
     }
 
     private static void OpenExternalImage(DisplayImage image, byte[] bytes)
@@ -1039,12 +1609,15 @@ public partial class MainWindow : Window
         return File.ReadAllBytes(full);
     }
 
-    private static BitmapImage DecodeImage(byte[] bytes)
+    private static BitmapImage DecodeImage(byte[] bytes) => DecodeBitmap(bytes, 0);
+
+    private static BitmapImage DecodeBitmap(byte[] bytes, int width)
     {
         using var stream = new MemoryStream(bytes, writable: false);
         var bitmap = new BitmapImage();
         bitmap.BeginInit();
         bitmap.CacheOption = BitmapCacheOption.OnLoad;
+        bitmap.DecodePixelWidth = width;
         bitmap.StreamSource = stream;
         bitmap.EndInit();
         bitmap.Freeze();
@@ -1063,10 +1636,13 @@ public partial class MainWindow : Window
             "image/webp" => ".webp",
             "image/bmp" => ".bmp",
             "image/svg+xml" => ".svg",
-            _ => Path.GetExtension(image.Source).ToLowerInvariant() is { Length: > 0 } extension ? extension : ".png"
+            _ => SafeImageExtension(Path.GetExtension(image.Source).ToLowerInvariant())
         };
     }
-    private void RenderWorkItem(DisplayItem item)
+
+    private static string SafeImageExtension(string extension) =>
+        extension is ".jpg" or ".jpeg" or ".gif" or ".webp" or ".bmp" or ".svg" or ".tif" or ".tiff" or ".ico" ? extension : ".png";
+    private void RenderWorkItem(DisplayItem item, Panel target)
     {
         var expanded = expandedWorkItems.Contains(item.Id);
         var summary = item.Detail.Replace("\r", "").Split('\n').FirstOrDefault(line => !string.IsNullOrWhiteSpace(line))?.Trim() ?? "No details";
@@ -1082,14 +1658,9 @@ public partial class MainWindow : Window
             BorderThickness = new Thickness(1),
             ToolTip = "Expand or collapse work details"
         };
-        var details = new TextBlock
-        {
-            Text = string.IsNullOrWhiteSpace(item.Detail) ? "No additional details." : item.Detail,
-            Margin = new Thickness(12, 4, 12, 12),
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = Brushes.LightGreen,
-            Visibility = expanded ? Visibility.Visible : Visibility.Collapsed
-        };
+        var details = TranscriptMarkdown.ReadOnlyText(string.IsNullOrWhiteSpace(item.Detail) ? "No additional details." : item.Detail, Brushes.LightGreen);
+        details.Margin = new Thickness(12, 4, 12, 12);
+        details.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
         var panel = new StackPanel(); panel.Children.Add(header); panel.Children.Add(details);
         var card = new Border
         {
@@ -1114,7 +1685,7 @@ public partial class MainWindow : Window
                 header.Content = $"[+] {item.Type} · {item.Status} · {summary}";
             }
         };
-        Transcript.Children.Add(card);
+        target.Children.Add(card);
     }
     private void RenderRequest(string id, PendingRequest request)
     {
@@ -1149,7 +1720,7 @@ public partial class MainWindow : Window
                 button.Click += async (_, _) => await Act(async () => { await Conversations.Answer(id, request.Id, new(decision, null)); await Refresh(); });
                 panel.Children.Add(button);
             }
-        Transcript.Children.Add(new Border { Child = panel, BorderBrush = Brushes.DarkKhaki, BorderThickness = new Thickness(1), Margin = new Thickness(0, 5, 0, 10) });
+        Transcript.Children.Add(new Border { Child = panel, Tag = "transcript-notice", BorderBrush = Brushes.DarkKhaki, BorderThickness = new Thickness(1), Margin = new Thickness(0, 5, 0, 10) });
     }
 
     private void RenewPairing(object sender, RoutedEventArgs e) { relay?.Services.GetRequiredService<PairingCode>().Renew(); _ = Refresh(); }
@@ -1168,14 +1739,85 @@ public partial class MainWindow : Window
         if (File.Exists(apk)) Process.Start(new ProcessStartInfo("explorer.exe") { Arguments = $"/select,\"{apk}\"", UseShellExecute = true });
         else ErrorDisplay.Text = "The signed Android APK is in the artifacts folder after scripts/Build-Android.ps1 runs.";
     }
+    private async void SaveCodexApiKey(object sender, RoutedEventArgs e) => await Act(() =>
+    {
+        if (relay is not null) throw new InvalidOperationException("Stop the server before replacing the Codex API key.");
+        if (string.IsNullOrWhiteSpace(CodexApiKeySetting.Password)) throw new InvalidOperationException("Paste an OpenAI Platform API key first.");
+        SaveConfiguration();
+        ErrorDisplay.Text = "API key saved securely. Start the server, then run Check Codex connection.";
+        return Task.CompletedTask;
+    });
+
+    private async void RemoveCodexApiKey(object sender, RoutedEventArgs e) => await Act(() =>
+    {
+        if (relay is not null) throw new InvalidOperationException("Stop the server before removing the Codex API key override.");
+        CodexCredentialStore.Clear();
+        settings.Host.CodexApiKeyOverride = false;
+        settings.Save();
+        UpdateCodexCredentialStatus();
+        ErrorDisplay.Text = "Saved API-key override removed. Codex will use its environment or sign-in store when it starts.";
+        return Task.CompletedTask;
+    });
+
     private async void CheckProvider(object sender, RoutedEventArgs e) => await Act(async () =>
     {
         if (relay is null) throw new InvalidOperationException("Start the server first.");
-        var status = await relay.Services.GetRequiredService<ProviderDiagnostics>().Check();
-        providerModel = status.ConfiguredModel ?? status.DefaultModel;
-        var binary = relay.Services.GetRequiredService<CodexConnection>().Executable;
-        ProviderDisplay.Text = $"{(status.SignInAvailable ? "Desktop sign-in found" : "Desktop sign-in missing")}\nModel: {status.ConfiguredModel ?? status.DefaultModel ?? "provider default"}\n{(status.ConfiguredModelInCatalog == false ? "Configured model is absent from this executable's catalog. " : "")}Inference has not been verified.\n{binary?.Source}\n{binary?.Path}";
+        var diagnostics = relay.Services.GetRequiredService<ProviderDiagnostics>();
+        var status = await diagnostics.Check();
+
+        var connection = relay.Services.GetRequiredService<CodexConnection>();
+        var binary = connection.Executable;
+        var fileVersion = binary is null ? null : TryFileVersion(binary.Path);
+        ProviderDisplay.Text = $"{(status.Connected ? "Codex process connected" : "Codex process unavailable")}\n" +
+            $"Authentication: {status.AuthenticationType ?? "not identified"}\n" +
+            $"Credential: {(status.CredentialPresent ? status.CredentialSource : "not detected")} ({status.CredentialEnvironmentVariable})\n" +
+            $"Credential fingerprint: {connection.CredentialInfo.Fingerprint ?? "unavailable"} (comparison only; key hidden)\n" +
+            $"Provider: {status.Provider ?? "not identified"}\n" +
+            $"Model: {status.ConfiguredModel ?? status.DefaultModel ?? "provider default"}\n" +
+            $"Model catalog: {(status.ConfiguredModelInCatalog == false ? "configured model is absent" : status.Models.Length > 0 ? $"{status.Models.Length} model(s) available" : "unavailable")}\n" +
+            "Inference access: not tested\n" +
+            $"Executable: {binary?.Source ?? "not resolved"}\n{binary?.Path ?? ""}{(fileVersion is null ? "" : $"\nFile version: {fileVersion}")}" +
+            (string.IsNullOrWhiteSpace(status.Error) ? "" : $"\nDiagnostic details: {status.Error}");
+        ProviderResolutionPanel.Visibility = Visibility.Collapsed;
     });
+
+    private async void VerifyProvider(object sender, RoutedEventArgs e) => await Act(async () =>
+    {
+        if (relay is null) throw new InvalidOperationException("Start the server first.");
+        VerifyProviderButton.IsEnabled = false;
+        try
+        {
+            var result = await relay.Services.GetRequiredService<ProviderDiagnostics>().VerifyInference();
+            ProviderDisplay.Text = result.Verified
+                ? $"Inference access verified\nModel: {result.Model ?? "provider default"}\nChecked: {result.CheckedAt.LocalDateTime:g}"
+                : $"Inference access failed\nModel: {result.Model ?? "provider default"}\n{result.Message}";
+            var projectFailure = result.ProviderStatus == 401 || result.Message.Contains("project", StringComparison.OrdinalIgnoreCase);
+            ProviderResolutionPanel.Visibility = projectFailure ? Visibility.Visible : Visibility.Collapsed;
+            ProviderResolutionText.Text = projectFailure
+                ? "The credential was accepted far enough to identify its project, but that project was rejected for this model. Grant the project model access or replace the saved key, restart Codex, and run this test again."
+                : "Update the credential or provider configuration, restart Codex, and run this test again.";
+        }
+        finally { VerifyProviderButton.IsEnabled = true; }
+    });
+
+    private async void RetryProviderUsage(object sender, RoutedEventArgs e) => await Act(async () =>
+    {
+        if (relay is null) throw new InvalidOperationException("Start the server first.");
+        var usage = await relay.Services.GetRequiredService<ProviderUsage>().Check(true);
+        UsageDisplay.Text = usage.Available
+            ? $"5hr: {UsageText(usage.FiveHour, true)} | weekly: {UsageText(usage.Weekly, false)}"
+            : usage.UnavailableReason ?? "Usage limits unavailable.";
+        UsageDisplay.ToolTip = usage.UnavailableReason ?? "Usage limits are unavailable.";
+    });
+
+    private void OpenProviderProject(object sender, RoutedEventArgs e) => OpenExternal("https://platform.openai.com/settings/organization/projects");
+    private void OpenProviderKeys(object sender, RoutedEventArgs e) => OpenExternal("https://platform.openai.com/api-keys");
+    private static void OpenExternal(string address) => Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });
+    private static string? TryFileVersion(string path)
+    {
+        try { return FileVersionInfo.GetVersionInfo(path).FileVersion; }
+        catch { return null; }
+    }
     private void OpenGuide(object sender, RoutedEventArgs e)
     {
         var file = Path.Combine(AppContext.BaseDirectory, "documentation", "SETUP.md");
