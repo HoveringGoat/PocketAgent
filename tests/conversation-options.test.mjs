@@ -75,6 +75,36 @@ test(
   },
 );
 
+test('external Codex threads stay out of the paired conversation list', async () => {
+  const directory = resolve(root, '.local', `external-visibility-${randomUUID()}`);
+  await mkdir(directory, { recursive: true });
+  const externalId = 'external-dot-thread';
+  await writeFile(
+    resolve(directory, 'fixture-history.json'),
+    JSON.stringify({
+      [externalId]: {
+        id: externalId,
+        name: 'Dot started task',
+        cwd: root,
+        model: 'gpt-6.1-sol',
+        historyMode: 'legacy',
+        status: { type: 'notLoaded' },
+        turns: [],
+      },
+    }),
+  );
+  const relay = await startRelay({ dataDirectory: directory });
+  try {
+    await relay.pair();
+    const response = await relay.request('/conversations');
+    const conversations = await response.json();
+    assert.equal(response.status, 200, conversations.error);
+    assert.equal(conversations.some((conversation) => conversation.id === externalId), false);
+  } finally {
+    await relay.stop();
+  }
+});
+
 test('conversation folders and models remain independent across turns and restarts', async () => {
   const options = {
     PocketAgent__PermissionMode: 'ask',

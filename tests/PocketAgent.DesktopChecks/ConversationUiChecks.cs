@@ -26,6 +26,11 @@ internal static class ConversationUiChecks
             AutomationProperties.GetName(edit) != "Edit conversation" ||
             window.FindName("PinButton") is not null || window.FindName("AccessButton") is not null)
             throw new InvalidOperationException("Conversation actions must use the Edit conversation button.");
+        if (window.FindName("ShowExternalToggle") is not CheckBox externalToggle ||
+            AutomationProperties.GetName(externalToggle) != "Show external conversations" ||
+            externalToggle.IsChecked == true ||
+            window.FindName("ExternalConversationActions") is not StackPanel { Visibility: Visibility.Collapsed })
+            throw new InvalidOperationException("External Codex conversations must be opt-in and keep their actions hidden until an external row is selected.");
         var settings = (DesktopSettings)typeof(MainWindow).GetField("settings", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
         settings.StartServerOnLaunch = false;
         settings.CheckUpdatesOnStartup = false;

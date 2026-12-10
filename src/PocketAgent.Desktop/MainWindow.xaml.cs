@@ -38,6 +38,7 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, string?> historyCursors = [];
     private readonly Dictionary<string, FrameworkElement> renderedRows = [];
     private readonly Dictionary<string, DisplayItem> renderedRowState = [];
+    private readonly Dictionary<string, ConversationSummary> sessionSummaries = [];
     private readonly HashSet<string> expandedWorkItems = [];
     private readonly HashSet<string> viewedImages = [];
     private ConversationSnapshot? conversation;
@@ -91,6 +92,8 @@ public partial class MainWindow : Window
         CheckUpdatesPeriodicallySetting.IsChecked = settings.CheckUpdatesPeriodically;
         AutomaticUpdatesSetting.IsChecked = settings.AutomaticUpdates;
         UpdateCodexExtensionOnStartupSetting.IsChecked = settings.UpdateCodexExtensionOnStartup;
+        ShowExternalToggle.IsChecked = settings.ShowExternalConversations;
+        ShowExternalToggle.IsEnabled = false;
         UiScaleSetting.SelectedValue = settings.UiScale;
         ApplyUiScale(settings.UiScale);
         ComposerSendSetting.SelectedIndex = Enum.IsDefined(settings.ComposerSend) ? (int)settings.ComposerSend : 0;
@@ -232,6 +235,7 @@ public partial class MainWindow : Window
             AutomaticUpdates = AutomaticUpdatesSetting.IsChecked == true,
             UpdateCodexExtensionOnStartup = UpdateCodexExtensionOnStartupSetting.IsChecked == true,
             LastSelectedConversationId = settings.LastSelectedConversationId,
+            ShowExternalConversations = settings.ShowExternalConversations,
             WindowLeft = settings.WindowLeft,
             WindowTop = settings.WindowTop,
             WindowWidth = settings.WindowWidth,
@@ -474,6 +478,7 @@ public partial class MainWindow : Window
         catch { await candidate.DisposeAsync(); throw; }
         relay = candidate;
         sessionSignature = "";
+        ShowExternalToggle.IsEnabled = true;
         ConnectionAddress.Text = host.ClientOrigin;
         SetDevicesRelayClientMode(host.Relay.ConnectsUpstream);
         SetServerToggle(true, "Starting...", false); SaveButton.IsEnabled = false;
@@ -692,12 +697,13 @@ public partial class MainWindow : Window
             try { await running.StopAsync(); }
             finally { await running.DisposeAsync(); }
         }
-        selected = null; conversation = null; rendered = ""; renderedConversation = null; JumpToLatestButton.Visibility = Visibility.Collapsed; SessionList.ItemsSource = null;
-        ConversationPanel.IsEnabled = false; ConversationActions.IsEnabled = false; InterruptButton.Visibility = Visibility.Hidden; ConversationLocation.Text = ""; ConversationMeta.Text = "No active conversation"; Transcript.Children.Clear(); Composer.Text = ""; ScheduledSummaryButton.Visibility = Visibility.Collapsed;
+        selected = null; conversation = null; rendered = ""; renderedConversation = null; JumpToLatestButton.Visibility = Visibility.Collapsed; SessionList.ItemsSource = null; sessionSummaries.Clear();
+        ConversationPanel.IsEnabled = false; ConversationActions.IsEnabled = false; ConversationActions.Visibility = Visibility.Visible; ExternalConversationActions.IsEnabled = false; ExternalConversationActions.Visibility = Visibility.Collapsed; InterruptButton.Visibility = Visibility.Hidden; ConversationLocation.Text = ""; ConversationMeta.Text = "No active conversation"; Transcript.Children.Clear(); Composer.Text = ""; Composer.IsReadOnly = false; ScheduledSummaryButton.Visibility = Visibility.Collapsed;
         PairingQr.Source = null; qrRendered = "";
         SetDevicesRelayClientMode(false);
         PairingDisplay.Text = ""; DeviceList.Children.Clear(); ConnectionAddress.Text = "";
         SetServerToggle(false); SaveButton.IsEnabled = true;
+        ShowExternalToggle.IsEnabled = false;
         PermissionModeSetting.IsEnabled = true;
     }
     private void SetServerToggle(bool running, string? label = null, bool enabled = true)
@@ -786,6 +792,14 @@ public partial class MainWindow : Window
     }
 
     private sealed record SessionEntry(string Id, string Label);
+    private void ToggleExternalConversations(object sender, RoutedEventArgs e)
+    {
+        settings.ShowExternalConversations = ShowExternalToggle.IsChecked == true;
+        try { settings.Save(); }
+        catch (Exception exception) { DesktopDiagnostics.LogException("external-conversations-setting-save", exception); }
+        _ = Refresh();
+    }
+
     private async Task Refresh()
     {
         if (relay is null || refreshing) return;
@@ -805,9 +819,12 @@ public partial class MainWindow : Window
                     : "Scan this QR using Add server in PocketAgent on Android."
                 : running.Services.GetRequiredService<PeerCertificates>().Status;
             DirectPairingPanel.Visibility = isRelayClient && !canPair ? Visibility.Collapsed : Visibility.Visible;
-            var sessions = await Conversations.List();
+            var localSessions = await Conversations.List();
+            var sessions = localSessions;
+            if (settings.ShowExternalConversations)
+                sessions = sessions.Concat(await Conversations.ListExternal()).OrderByDescending(session => session.LastMessageAt ?? session.CreatedAt).ThenBy(session => session.Id, StringComparer.Ordinal).ToArray();
             if (relay != running) return;
-            codexIdle = !sessions.Any(session => PocketAgent.Conversations.IsActiveStatus(session.Status));
+            codexIdle = !localSessions.Any(session => PocketAgent.Conversations.IsActiveStatus(session.Status));
             UpdateCodexSwitch();
             var usage = await running.Services.GetRequiredService<ProviderUsage>().Check();
             if (relay != running) return;
@@ -821,10 +838,12 @@ public partial class MainWindow : Window
             if (selected is not null && !sessions.Any(session => session.Id == selected))
             {
                 selected = null; conversation = null; rendered = ""; renderedConversation = null; JumpToLatestButton.Visibility = Visibility.Collapsed;
-                ConversationPanel.IsEnabled = false; ConversationActions.IsEnabled = false; InterruptButton.Visibility = Visibility.Hidden; ConversationLocation.Text = ""; ConversationMeta.Text = "No active conversation"; Transcript.Children.Clear(); ScheduledSummaryButton.Visibility = Visibility.Collapsed;
+                ConversationPanel.IsEnabled = false; ConversationActions.IsEnabled = false; ConversationActions.Visibility = Visibility.Visible; ExternalConversationActions.IsEnabled = false; ExternalConversationActions.Visibility = Visibility.Collapsed; InterruptButton.Visibility = Visibility.Hidden; ConversationLocation.Text = ""; ConversationMeta.Text = "No active conversation"; Transcript.Children.Clear(); Composer.IsReadOnly = false; ScheduledSummaryButton.Visibility = Visibility.Collapsed;
                 settingDraft = true; Composer.Clear(); settingDraft = false;
                 RememberSelectedConversation(null);
             }
+            sessionSummaries.Clear();
+            foreach (var session in sessions) sessionSummaries[session.Id] = session;
             var hadNoSelection = selected is null;
             selected ??= RestoreLastSelectedConversation(sessions);
             if (hadNoSelection && selected is not null)
@@ -837,7 +856,7 @@ public partial class MainWindow : Window
             if (signature != sessionSignature)
             {
                 changingList = true;
-                SessionList.ItemsSource = sessions.Select(session => new SessionEntry(session.Id, $"{session.Title}\n{session.Status}")).ToArray();
+                SessionList.ItemsSource = sessions.Select(session => new SessionEntry(session.Id, $"{session.Title}\n{(session.External ? "External · " : "")}{session.Status}")).ToArray();
                 SessionList.SelectedItem = SessionList.Items.Cast<SessionEntry>().FirstOrDefault(item => item.Id == selected);
                 changingList = false; sessionSignature = signature;
             }
@@ -862,7 +881,10 @@ public partial class MainWindow : Window
             if (Navigation.SelectedIndex == 1) RenderDevices();
             if (selected is null) return;
             var expected = selected;
-            var snapshot = await Conversations.Get(expected);
+            if (!sessionSummaries.TryGetValue(expected, out var selectedSummary)) return;
+            var snapshot = selectedSummary.External
+                ? await Conversations.GetExternal(selectedSummary)
+                : await Conversations.Get(expected);
             if (relay != running || selected != expected) return;
             if (!historyCursors.ContainsKey(expected)) historyCursors[expected] = snapshot.HistoryBefore;
             var historical = olderHistory.GetValueOrDefault(expected);
@@ -875,7 +897,11 @@ public partial class MainWindow : Window
             snapshot = MergeOptimistic(snapshot);
             conversation = snapshot;
             ConversationPanel.IsEnabled = true;
-            ConversationActions.IsEnabled = true;
+            ConversationActions.Visibility = snapshot.External ? Visibility.Collapsed : Visibility.Visible;
+            ConversationActions.IsEnabled = !snapshot.External;
+            ExternalConversationActions.Visibility = snapshot.External ? Visibility.Visible : Visibility.Collapsed;
+            ExternalConversationActions.IsEnabled = snapshot.External;
+            Composer.IsReadOnly = snapshot.External;
             ServerNameDisplay.Text = snapshot.HostName;
             ConversationLocation.Text = snapshot.WorkingDirectory;
             var modelLabel = snapshot.Model ?? "Unavailable";
@@ -934,7 +960,7 @@ public partial class MainWindow : Window
         var status = string.IsNullOrWhiteSpace(snapshot.Status) ? "idle" : snapshot.Status;
         var modelLabel = snapshot.Model ?? "Unavailable";
         var reasoningLabel = snapshot.ReasoningEffort is { } effort ? ReasoningLabel(effort) : "Unavailable";
-        return $"{status}{work} - {modelLabel} {reasoningLabel}";
+        return snapshot.External ? $"external - {status}{work} - {modelLabel} {reasoningLabel}" : $"{status}{work} - {modelLabel} {reasoningLabel}";
     }
 
 
@@ -1026,7 +1052,9 @@ public partial class MainWindow : Window
         var previousOffset = TranscriptScroll.VerticalOffset;
         try
         {
-            var page = await Conversations.History(id, before, 50);
+            var page = conversation.External && sessionSummaries.TryGetValue(id, out var externalSummary)
+                ? await Conversations.ExternalHistory(externalSummary, before, 50)
+                : await Conversations.History(id, before, 50);
             if (selected != id || relay != host || conversation is null) return;
             if (!olderHistory.TryGetValue(id, out var items)) olderHistory[id] = items = [];
             var known = items.Select(item => item.Id).Concat(conversation.Items.Select(item => item.Id)).ToHashSet(StringComparer.Ordinal);
@@ -1138,6 +1166,25 @@ public partial class MainWindow : Window
         _ => value
     };
     private sealed record EffortChoice(string? Value, string Label);
+    private async void MakeExternalRegular(object sender, RoutedEventArgs e) => await Act(async () =>
+    {
+        if (relay is null || selected is not { } id || !sessionSummaries.TryGetValue(id, out var summary) || !summary.External) return;
+        if (AppDialogs.Show(this, "Make this external Codex conversation a regular PocketAgent conversation? It will remain hidden from paired devices until you grant access.", "Make regular", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+        await Conversations.AdoptExternal(summary);
+        await Refresh();
+    });
+
+    private async void ArchiveExternal(object sender, RoutedEventArgs e) => await Act(async () =>
+    {
+        if (relay is null || selected is not { } id || !sessionSummaries.TryGetValue(id, out var summary) || !summary.External) return;
+        if (AppDialogs.Show(this, "Archive this external Codex conversation? It will move to Codex's archived sessions and disappear from PocketAgent's external list.", "Archive external conversation", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+        await Conversations.ArchiveExternal(summary);
+        selected = null;
+        conversation = null;
+        RememberSelectedConversation(null);
+        await Refresh();
+    });
+
     private async void ArchiveConversation(object sender, RoutedEventArgs e) => await Act(async () =>
     {
         if (relay is null || conversation is null) return;

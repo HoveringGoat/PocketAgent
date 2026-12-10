@@ -60,6 +60,7 @@ manually forwarded TCP port for internet access.
   questions in one transcript.
 - Collapse work cards without losing their state while the transcript updates.
 - Archive and restore conversations without deleting provider history.
+- On desktop, optionally discover Codex conversations started outside PocketAgent. External rows remain desktop-only until explicitly imported and granted device access; they can also be archived directly in Codex.
 
 ### Working while the agent is busy
 

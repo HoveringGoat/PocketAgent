@@ -194,6 +194,25 @@ public sealed class LocalStore
         ServerDiagnostics.Log("conversation", LogLevel.Information, $"conversation_saved conversation_id={id} owner={(deviceId is null ? "desktop" : "device")}");
     }
 
+    public void ImportConversation(ConversationReference source)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            INSERT OR IGNORE INTO conversations (id,title,created_at,repository,model,archived,reasoning_effort,pinned,last_message_at)
+            VALUES ($id,$title,$created,$repository,$model,0,$reasoning,0,$lastMessage)
+            """;
+        command.Parameters.AddWithValue("$id", source.Id);
+        command.Parameters.AddWithValue("$title", source.Title);
+        command.Parameters.AddWithValue("$created", source.CreatedAt.ToUnixTimeSeconds());
+        command.Parameters.AddWithValue("$repository", source.WorkingDirectory);
+        command.Parameters.AddWithValue("$model", (object?)source.Model ?? DBNull.Value);
+        command.Parameters.AddWithValue("$reasoning", (object?)source.ReasoningEffort ?? DBNull.Value);
+        command.Parameters.AddWithValue("$lastMessage", (object?)source.LastMessageAt?.ToUnixTimeMilliseconds() ?? DBNull.Value);
+        command.ExecuteNonQuery();
+        ServerDiagnostics.Log("conversation", LogLevel.Information, $"conversation_imported conversation_id={source.Id} owner=desktop");
+    }
+
     public void ResetConversation(string oldId, string newId, ConversationReference source)
     {
         using var connection = Open();

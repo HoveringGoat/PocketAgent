@@ -66,6 +66,7 @@
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
           <DockPanel Margin="0,0,0,12">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+              <CheckBox x:Name="ShowExternalToggle" Content="Show external" AutomationProperties.Name="Show external conversations" ToolTip="Show Codex conversations started outside PocketAgent on this desktop only." Click="ToggleExternalConversations" VerticalAlignment="Center" Margin="0,0,10,0" Padding="4,6"/>
               <Button Content="+" AutomationProperties.Name="New conversation" ToolTip="New conversation" Click="NewConversation"/>
               <StackPanel x:Name="ConversationActions" Orientation="Horizontal" IsEnabled="False">
                 <Button x:Name="EditConversationButton" Content="" ContentTemplate="{StaticResource EditIconTemplate}" ToolTip="Edit conversation" AutomationProperties.Name="Edit conversation" Click="EditConversation" MinWidth="34" Height="32" Padding="4,2" Foreground="#C1DAA6"/>
@@ -73,6 +74,10 @@
                 <Button x:Name="ArchiveButton" Content="" ContentTemplate="{StaticResource ArchiveIconTemplate}" ToolTip="Archive conversation" AutomationProperties.Name="Archive conversation" Click="ArchiveConversation" MinWidth="34" Height="32" Padding="4,2" Foreground="#C1DAA6"/>
                 <Button x:Name="ResetConversationButton" Content="" ContentTemplate="{StaticResource ResetIconTemplate}" ToolTip="Reset conversation" AutomationProperties.Name="Reset conversation" Click="ResetConversation" MinWidth="34" Height="32" Padding="4,2" Foreground="#C1DAA6"/>
                 <Button x:Name="ArchivedButton" Content="" ContentTemplate="{StaticResource UnarchiveIconTemplate}" ToolTip="View archived conversations" AutomationProperties.Name="View archived conversations" Click="ShowArchived" MinWidth="34" Height="32" Padding="4,2" Foreground="#C1DAA6"/>
+              </StackPanel>
+              <StackPanel x:Name="ExternalConversationActions" Orientation="Horizontal" Visibility="Collapsed" Margin="8,0,0,0">
+                <Button x:Name="MakeRegularButton" Content="Make regular" ToolTip="Import this external Codex conversation into PocketAgent" AutomationProperties.Name="Make external conversation regular" Click="MakeExternalRegular" Padding="10,5"/>
+                <Button x:Name="ArchiveExternalButton" Content="Archive" ToolTip="Archive this external Codex conversation" AutomationProperties.Name="Archive external conversation" Click="ArchiveExternal" Padding="10,5" Margin="4,0,0,0"/>
               </StackPanel>
             </StackPanel>
             <ListBox x:Name="SessionList" Background="#18271F" Foreground="#EBF1EA" BorderThickness="0" DisplayMemberPath="Label" SelectionChanged="SessionSelected" ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Disabled">

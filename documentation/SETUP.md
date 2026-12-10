@@ -83,6 +83,8 @@ Messages preserve user, assistant and activity roles. Assistant and user message
 
 ## Desktop conversations
 
+The Sessions page keeps external Codex work separate from PocketAgent by default. Turn on **Show external** to discover persisted Codex conversations started by the CLI, VS Code, or another local app-server client that shares this desktop's Codex home. External rows are marked and read-only: select **Make regular** to import one into PocketAgent, or **Archive** to move it to Codex's archived sessions. Importing does not grant any paired device access; use **Edit conversation > Manage device access** if the conversation should appear on Android. The external discovery list is desktop-only and is never returned by the Android conversation API.
+
 Drag one PNG or JPEG from File Explorer over **Message Codex**. When the composer highlights and says **Drop image to attach**, release the file to preview it. You can edit the caption or remove the image before sending. If the hovered file is unsupported or a draft already has an image, the composer shows what to do.
 
 Copy an image or screenshot and paste it into **Message Codex** with Ctrl+V or the Paste menu. On Android, long-press the composer and choose **Paste**, or paste an image from a compatible keyboard. Check the thumbnail, choose **Remove image** if needed, then send it with or without a caption. Each draft holds one pasted image and keeps it until Send succeeds, you remove it, or you close the app. On Android, image paste requires desktop/server 0.3.45 or later. If you connect through a separate relay node, update it to 0.3.45 or later too so it can carry larger images. Remove the image to schedule the text.
