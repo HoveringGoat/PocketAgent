@@ -243,6 +243,30 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       reply({});
       break;
     }
+    case 'fixture/request-approval': {
+      if (!threads[params.threadId]) throw new Error('Expected a valid fixture thread.');
+      write({
+        id: 900,
+        method: 'item/commandExecution/requestApproval',
+        params: {
+          threadId: params.threadId,
+          turnId: params.turnId ?? 'active-turn',
+          itemId: 'approval-item',
+          command: 'git status --short',
+          cwd: threads[params.threadId].cwd,
+          reason: 'Observe an external pending request.',
+          availableDecisions: ['accept', 'decline', 'cancel'],
+        },
+      });
+      reply({});
+      break;
+    }
+    case 'fixture/resolve-approval': {
+      if (!threads[params.threadId]) throw new Error('Expected a valid fixture thread.');
+      notify('serverRequest/resolved', { threadId: params.threadId, requestId: 900 });
+      reply({});
+      break;
+    }
     case 'thread/name/set': {
       const thread = threads[params.threadId];
       if (!thread || !params.name?.trim()) throw new Error('Expected a valid thread and name.');

@@ -964,8 +964,8 @@ public partial class MainWindow : Window
             ResetConversationButton.IsEnabled = ModelButton.IsEnabled;
             ConversationMeta.Text = FormatConversationMeta(snapshot);
             ConversationMetaSurface.BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(snapshot.ActiveTurnId is null ? "#47604B" : "#A7BAA7"));
-            InterruptButton.IsEnabled = snapshot.ActiveTurnId is not null;
-            InterruptButton.Visibility = snapshot.ActiveTurnId is null ? Visibility.Hidden : Visibility.Visible;
+            InterruptButton.IsEnabled = !snapshot.External && snapshot.ActiveTurnId is not null;
+            InterruptButton.Visibility = snapshot.External || snapshot.ActiveTurnId is null ? Visibility.Hidden : Visibility.Visible;
             SendButton.Content = "Send";
             RefreshComposerAttachment();
             UpdateScheduledSummary(snapshot.Id);
@@ -1466,7 +1466,7 @@ public partial class MainWindow : Window
             error.Margin = new Thickness(12);
             Transcript.Children.Add(error);
         }
-        foreach (var request in snapshot.Requests) RenderRequest(snapshot.Id, request);
+        foreach (var request in snapshot.Requests) RenderRequest(snapshot.Id, request, snapshot.External);
         if (followingLatest) TranscriptScroll.ScrollToEnd();
     }
 
@@ -1789,13 +1789,13 @@ public partial class MainWindow : Window
         };
         target.Children.Add(card);
     }
-    private void RenderRequest(string id, PendingRequest request)
+    private void RenderRequest(string id, PendingRequest request, bool external)
     {
         var panel = new StackPanel { Margin = new Thickness(12) };
-        panel.Children.Add(new TextBlock { Text = request.Supported ? "Your input is needed" : "Unsupported request · stop work and handle this on the desktop", FontWeight = FontWeights.Bold });
+        panel.Children.Add(new TextBlock { Text = external ? "External Codex request · handle this in Codex" : request.Supported ? "Your input is needed" : "Unsupported request · stop work and handle this on the desktop", FontWeight = FontWeights.Bold });
         if (request.Parameters.Text("command").Length > 0) panel.Children.Add(new TextBlock { Text = request.Parameters.Text("command") });
         if (request.Parameters.Text("reason").Length > 0) panel.Children.Add(new TextBlock { Text = request.Parameters.Text("reason") });
-        if (request.Supported && request.Method == "item/tool/requestUserInput")
+        if (!external && request.Supported && request.Method == "item/tool/requestUserInput")
         {
             var answers = new Dictionary<string, Func<string>>();
             foreach (var question in request.Parameters.GetProperty("questions").EnumerateArray())
@@ -1815,7 +1815,7 @@ public partial class MainWindow : Window
             submit.Click += async (_, _) => await Act(async () => { await Conversations.Answer(id, request.Id, new(null, answers.ToDictionary(pair => pair.Key, pair => new[] { pair.Value() }))); await Refresh(); });
             panel.Children.Add(submit);
         }
-        else if (request.Supported)
+        else if (!external && request.Supported)
             foreach (var decision in request.Decisions)
             {
                 var button = new Button { Content = decision == "accept" ? "Approve once" : decision == "decline" ? "Deny" : "Cancel work", HorizontalAlignment = HorizontalAlignment.Left };

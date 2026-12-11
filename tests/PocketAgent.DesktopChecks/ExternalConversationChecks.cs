@@ -78,6 +78,14 @@ internal static class ExternalConversationChecks
             if (active.Status != "running" || active.ActiveTurnId != "active-turn")
                 throw new InvalidOperationException("A rejected adoption did not preserve the provider's active state.");
 
+            await connection.Request("fixture/request-approval", new { threadId, turnId = "active-turn" }).ConfigureAwait(false);
+            var pending = await WaitForPendingRequest(service, summary).ConfigureAwait(false);
+            if (pending.Requests.Length != 1 || pending.Requests[0].Method != "item/commandExecution/requestApproval")
+                throw new InvalidOperationException("An external pending request was not observable.");
+            await AssertReadOnly(() => service.Answer(threadId, pending.Requests[0].Id, new AnswerRequest("accept", null)), "answering").ConfigureAwait(false);
+            await AssertReadOnly(() => service.Interrupt(threadId), "interrupting").ConfigureAwait(false);
+            await connection.Request("fixture/resolve-approval", new { threadId }).ConfigureAwait(false);
+
             await connection.Request("fixture/set-status", new { threadId, status = new { type = "idle" } }).ConfigureAwait(false);
             var adopted = await service.AdoptExternal(summary).ConfigureAwait(false);
             if (adopted.External || adopted.Status != "idle" || !(await service.List().ConfigureAwait(false)).Any(row => row.Id == threadId))
@@ -103,6 +111,30 @@ internal static class ExternalConversationChecks
             return;
         }
         throw new InvalidOperationException("Adopting an active external conversation must be rejected.");
+    }
+
+    private static async Task<ConversationSnapshot> WaitForPendingRequest(Conversations service, ConversationSummary summary)
+    {
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            var snapshot = await service.GetExternal(summary).ConfigureAwait(false);
+            if (snapshot.Requests.Length > 0) return snapshot;
+            await Task.Delay(20).ConfigureAwait(false);
+        }
+        throw new InvalidOperationException("Timed out waiting for the external pending request.");
+    }
+
+    private static async Task AssertReadOnly(Func<Task> action, string operation)
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+        }
+        catch (ApiException exception) when (exception.Status == 409)
+        {
+            return;
+        }
+        throw new InvalidOperationException($"External conversations must reject {operation} while they are read-only.");
     }
 
     private static string FindNode()

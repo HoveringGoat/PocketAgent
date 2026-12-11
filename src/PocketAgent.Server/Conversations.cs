@@ -442,6 +442,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            if (state.External) return;
             if (state.ActiveTurnId is null || state.Status is not ("running" or "awaiting-input") || state.Requests.Count > 0)
                 return;
             var now = DateTimeOffset.UtcNow;
@@ -485,6 +486,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state);
             store.RenameConversation(id, title.Trim());
             state.Reference = state.Reference with { Title = title.Trim() };
@@ -514,6 +516,11 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         if (state.Reference.Archived) throw new ApiException(409, "Restore this conversation before changing it or sending messages.");
     }
 
+    private static void RequirePocketAgentConversation(State state)
+    {
+        if (state.External) throw new ApiException(409, "External Codex conversations are read-only until they are made regular.");
+    }
+
     public void RequireAccess(string id, string? deviceId)
     {
         if (deviceId is null) return;
@@ -533,6 +540,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state); RequireIdle(state);
             var option = await ValidateModel(model);
             var previous = state.Reference.ReasoningEffort;
@@ -552,6 +560,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state);
             RequireIdle(state);
             var option = await ValidateModel(model);
@@ -574,6 +583,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state); RequireIdle(state);
             if (effort is not null) await ValidateReasoning(state.Reference.Model, effort);
             store.SetReasoningEffort(id, effort);
@@ -595,6 +605,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                 await state.Gate.WaitAsync();
                 try
                 {
+                    RequirePocketAgentConversation(state);
                     RequireIdle(state);
                     store.SetArchived(id, archived);
                     state.Reference = state.Reference with { Archived = archived };
@@ -655,6 +666,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state);
             store.SetPinned(id, pinned);
             state.Reference = state.Reference with { Pinned = pinned };
@@ -690,6 +702,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state);
             if (expectedTurnId is not null)
             {
@@ -768,6 +781,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             if (state.ActiveTurnId is null)
                 throw new ApiException(409, "There is no confirmed active turn to interrupt.");
             await codex.Request("turn/interrupt", new { threadId = id, turnId = state.ActiveTurnId });
@@ -783,6 +797,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             if (!state.Requests.TryGetValue(requestId, out var entry) || !entry.Request.Supported)
                 throw new ApiException(409, "This request was resolved, is stale, or is unsupported.");
             object response;
@@ -1066,7 +1081,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
 
     private static void ApplyExternalThreadState(State state, JsonElement thread)
     {
-        state.Status = ExternalStatus(thread.Field("status"));
+        state.Status = state.Requests.Count > 0 ? "awaiting-input" : ExternalStatus(thread.Field("status"));
         state.ActiveTurnId = IsActiveStatus(state.Status)
             ? ExternalTurnId(thread) ?? state.ActiveTurnId
             : null;
