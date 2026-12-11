@@ -8,12 +8,17 @@ const workflow = await readFile(workflowPath, 'utf8');
 const buildAndroid = await readFile(buildAndroidPath, 'utf8');
 const [, desktopJob, androidJob] = workflow.split(/^  (?:desktop|android):\r?$/m);
 
-test('release workflow is manually dispatched per platform and version', () => {
+test('release workflow is manually dispatched per platform and resolves its version', () => {
   assert.match(workflow, /workflow_dispatch:/);
   assert.match(workflow, /type: choice/);
   assert.match(workflow, /- Desktop/);
   assert.match(workflow, /- Android/);
-  assert.match(workflow, /version:/);
+  assert.doesNotMatch(workflow, /inputs\.version/);
+  assert.doesNotMatch(workflow, /^      version:/m);
+  assert.match(workflow, /group: pocketagent-release-\$\{\{ inputs\.target \}\}/);
+  assert.doesNotMatch(workflow, /group: pocketagent-release-\$\{\{ inputs\.target \}\}-\$\{\{ github\.ref_name \}\}/);
+  assert.match(desktopJob, /Release\.ps1 -Target Desktop -Publish -Clean/);
+  assert.match(androidJob, /Release\.ps1 -Target Android -CiSigning -Publish -Clean/);
   assert.match(workflow, /contents: write/);
   assert.match(workflow, /GH_TOKEN: \$\{\{ github\.token \}\}/);
   assert.doesNotMatch(workflow, /-CommitChanges/);

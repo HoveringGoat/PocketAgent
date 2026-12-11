@@ -10,16 +10,12 @@ on:
         options:
           - Desktop
           - Android
-      version:
-        description: Version already recorded in the selected platform files
-        required: true
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: pocketagent-release-${{ inputs.target }}-${{ inputs.version }}
+  group: pocketagent-release-${{ inputs.target }}
   cancel-in-progress: false
 
 jobs:
@@ -50,8 +46,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: ./scripts/Release.ps1 -Version $env:RELEASE_VERSION -Target Desktop -Publish -Clean
+        run: ./scripts/Release.ps1 -Target Desktop -Publish -Clean
 
   android:
     name: Publish Android release
@@ -87,7 +82,6 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ inputs.version }}
           POCKETAGENT_ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           POCKETAGENT_ANDROID_SIGNING_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-        run: ./scripts/Release.ps1 -Version $env:RELEASE_VERSION -Target Android -CiSigning -Publish -Clean
+        run: ./scripts/Release.ps1 -Target Android -CiSigning -Publish -Clean
