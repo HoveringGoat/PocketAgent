@@ -83,7 +83,7 @@ Messages preserve user, assistant and activity roles. Assistant and user message
 
 ## Desktop conversations
 
-The Sessions page keeps external Codex work separate from PocketAgent by default. Turn on **Show external** to discover persisted Codex conversations started by the CLI, VS Code, or another local app-server client that shares this desktop's Codex home. External rows are marked and read-only: select **Make regular** to import one into PocketAgent, or **Archive** to move it to Codex's archived sessions. Importing does not grant any paired device access; use **Edit conversation > Manage device access** if the conversation should appear on Android. The external discovery list is desktop-only and is never returned by the Android conversation API.
+The Sessions page keeps external Codex work separate from PocketAgent by default. Turn on **Show external** to discover persisted Codex conversations started by the CLI, VS Code, or another local app-server client that shares this desktop's Codex home. External rows are marked and read-only: select **Make regular** to import one into PocketAgent, or **Archive** to move it to Codex's archived sessions. Selecting an external row refreshes its transcript from Codex, so turns added later in the same desktop session appear without restarting PocketAgent. External discovery is throttled and cached independently from the normal one-second session refresh; if Codex history discovery is slow or unavailable, local PocketAgent conversations remain usable. **Make regular** rechecks Codex immediately and refuses an active thread until it is idle. Importing does not grant any paired device access; use **Edit conversation > Manage device access** if the conversation should appear on Android. The external discovery list is desktop-only and is never returned by the Android conversation API.
 
 Drag one PNG or JPEG from File Explorer over **Message Codex**. When the composer highlights and says **Drop image to attach**, release the file to preview it. You can edit the caption or remove the image before sending. If the hovered file is unsupported or a draft already has an image, the composer shows what to do.
 
@@ -109,6 +109,12 @@ The focused desktop conversation check uses the native WPF window and captures l
 
 ```powershell
 dotnet run --project tests/PocketAgent.DesktopChecks -c Release -- --conversation-ui
+```
+
+The focused external-conversation check verifies transcript refresh, active-thread import rejection, and successful idle import:
+
+```powershell
+dotnet run --project tests/PocketAgent.DesktopChecks -c Release -- --external-conversations
 ```
 
 The Android source check uses the pinned Gradle wrapper and JDK 17 or 21:

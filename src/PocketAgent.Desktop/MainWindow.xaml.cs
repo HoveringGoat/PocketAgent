@@ -28,6 +28,7 @@ public partial class MainWindow : Window
     // Codex; this is only a rendering budget for the desktop view.
     private const int MaxRenderedItems = 400;
     private const int MaxRenderedCharacters = 300_000;
+    private static readonly TimeSpan ExternalConversationRefreshInterval = TimeSpan.FromSeconds(5);
     private DesktopSettings settings = new();
     private WebApplication? relay;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
@@ -39,6 +40,9 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, FrameworkElement> renderedRows = [];
     private readonly Dictionary<string, DisplayItem> renderedRowState = [];
     private readonly Dictionary<string, ConversationSummary> sessionSummaries = [];
+    private ConversationSummary[] externalSessions = [];
+    private DateTimeOffset externalSessionsFetchedAt = DateTimeOffset.MinValue;
+    private Task? externalSessionsRefresh;
     private readonly HashSet<string> expandedWorkItems = [];
     private readonly HashSet<string> viewedImages = [];
     private ConversationSnapshot? conversation;
@@ -697,6 +701,9 @@ public partial class MainWindow : Window
             try { await running.StopAsync(); }
             finally { await running.DisposeAsync(); }
         }
+        externalSessions = [];
+        externalSessionsFetchedAt = DateTimeOffset.MinValue;
+        externalSessionsRefresh = null;
         selected = null; conversation = null; rendered = ""; renderedConversation = null; JumpToLatestButton.Visibility = Visibility.Collapsed; SessionList.ItemsSource = null; sessionSummaries.Clear();
         ConversationPanel.IsEnabled = false; ConversationActions.IsEnabled = false; ConversationActions.Visibility = Visibility.Visible; ExternalConversationActions.IsEnabled = false; ExternalConversationActions.Visibility = Visibility.Collapsed; InterruptButton.Visibility = Visibility.Hidden; ConversationLocation.Text = ""; ConversationMeta.Text = "No active conversation"; Transcript.Children.Clear(); Composer.Text = ""; Composer.IsReadOnly = false; ScheduledSummaryButton.Visibility = Visibility.Collapsed;
         PairingQr.Source = null; qrRendered = "";
@@ -795,9 +802,50 @@ public partial class MainWindow : Window
     private void ToggleExternalConversations(object sender, RoutedEventArgs e)
     {
         settings.ShowExternalConversations = ShowExternalToggle.IsChecked == true;
+        if (!settings.ShowExternalConversations)
+        {
+            externalSessions = [];
+            externalSessionsFetchedAt = DateTimeOffset.MinValue;
+        }
+        else externalSessionsFetchedAt = DateTimeOffset.MinValue;
         try { settings.Save(); }
         catch (Exception exception) { DesktopDiagnostics.LogException("external-conversations-setting-save", exception); }
         _ = Refresh();
+    }
+
+    private void RequestExternalSessionsRefresh(Conversations service, WebApplication running)
+    {
+        if (DateTimeOffset.UtcNow - externalSessionsFetchedAt < ExternalConversationRefreshInterval || externalSessionsRefresh is { IsCompleted: false }) return;
+        externalSessionsRefresh = LoadExternalSessions(service, running);
+    }
+
+    private async Task LoadExternalSessions(Conversations service, WebApplication running)
+    {
+        try
+        {
+            var sessions = await service.ListExternal();
+            if (relay == running) externalSessions = sessions;
+        }
+        catch (Exception exception)
+        {
+            DesktopDiagnostics.LogException("external-conversations-refresh", exception);
+        }
+        finally
+        {
+            if (relay == running)
+            {
+                externalSessionsFetchedAt = DateTimeOffset.UtcNow;
+                externalSessionsRefresh = null;
+                if (!closing && settings.ShowExternalConversations)
+                    _ = Dispatcher.BeginInvoke(new Action(() => _ = Refresh()));
+            }
+        }
+    }
+
+    private void InvalidateExternalSessions(string? removedId = null)
+    {
+        if (removedId is not null) externalSessions = externalSessions.Where(session => session.Id != removedId).ToArray();
+        externalSessionsFetchedAt = DateTimeOffset.MinValue;
     }
 
     private async Task Refresh()
@@ -822,7 +870,12 @@ public partial class MainWindow : Window
             var localSessions = await Conversations.List();
             var sessions = localSessions;
             if (settings.ShowExternalConversations)
-                sessions = sessions.Concat(await Conversations.ListExternal()).OrderByDescending(session => session.LastMessageAt ?? session.CreatedAt).ThenBy(session => session.Id, StringComparer.Ordinal).ToArray();
+            {
+                RequestExternalSessionsRefresh(Conversations, running);
+                var localIds = localSessions.Select(session => session.Id).ToHashSet(StringComparer.Ordinal);
+                sessions = sessions.Concat(externalSessions.Where(session => !localIds.Contains(session.Id)))
+                    .OrderByDescending(session => session.LastMessageAt ?? session.CreatedAt).ThenBy(session => session.Id, StringComparer.Ordinal).ToArray();
+            }
             if (relay != running) return;
             codexIdle = !localSessions.Any(session => PocketAgent.Conversations.IsActiveStatus(session.Status));
             UpdateCodexSwitch();
@@ -1171,6 +1224,7 @@ public partial class MainWindow : Window
         if (relay is null || selected is not { } id || !sessionSummaries.TryGetValue(id, out var summary) || !summary.External) return;
         if (AppDialogs.Show(this, "Make this external Codex conversation a regular PocketAgent conversation? It will remain hidden from paired devices until you grant access.", "Make regular", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
         await Conversations.AdoptExternal(summary);
+        InvalidateExternalSessions(id);
         await Refresh();
     });
 
@@ -1179,6 +1233,7 @@ public partial class MainWindow : Window
         if (relay is null || selected is not { } id || !sessionSummaries.TryGetValue(id, out var summary) || !summary.External) return;
         if (AppDialogs.Show(this, "Archive this external Codex conversation? It will move to Codex's archived sessions and disappear from PocketAgent's external list.", "Archive external conversation", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
         await Conversations.ArchiveExternal(summary);
+        InvalidateExternalSessions(id);
         selected = null;
         conversation = null;
         RememberSelectedConversation(null);

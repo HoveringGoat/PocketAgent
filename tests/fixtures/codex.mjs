@@ -216,6 +216,33 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'thread/list':
       reply({ data: Object.values(threads), nextCursor: null });
       break;
+    case 'fixture/append-turn': {
+      const thread = threads[params.threadId];
+      if (!thread) throw new Error('Expected a valid fixture thread.');
+      thread.turns.push({
+        id: params.turnId,
+        status: 'completed',
+        startedAt: Math.floor(Date.now() / 1000),
+        completedAt: Math.floor(Date.now() / 1000),
+        durationMs: 1,
+        items: [
+          { id: `${params.turnId}-user`, type: 'userMessage', content: [{ type: 'text', text: params.text }] },
+          { id: `${params.turnId}-reply`, type: 'agentMessage', text: `${params.text} reply` },
+        ],
+      });
+      thread.updatedAt = Math.floor(Date.now() / 1000);
+      save();
+      reply({});
+      break;
+    }
+    case 'fixture/set-status': {
+      const thread = threads[params.threadId];
+      if (!thread) throw new Error('Expected a valid fixture thread.');
+      thread.status = params.status;
+      save();
+      reply({});
+      break;
+    }
     case 'thread/name/set': {
       const thread = threads[params.threadId];
       if (!thread || !params.name?.trim()) throw new Error('Expected a valid thread and name.');

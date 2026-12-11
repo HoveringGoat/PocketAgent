@@ -40,6 +40,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         public long? LastWorkDurationMs { get; set; }
         public bool Hydrating { get; set; }
         public bool HasWork { get; set; }
+        public string? ExternalRevision { get; set; }
         public string? ActivePrompt { get; set; }
         public string? SourceDeviceId { get; set; }
         public string? ScheduledMessageId { get; set; }
@@ -134,7 +135,11 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         if (!summary.External) throw new ApiException(400, "That conversation is not external.");
         var state = await GetExternalState(summary);
         await state.Gate.WaitAsync();
-        try { return Snapshot(state); }
+        try
+        {
+            await RefreshExternalState(state);
+            return Snapshot(state);
+        }
         finally { state.Gate.Release(); }
     }
 
@@ -142,6 +147,9 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
     {
         if (!summary.External) throw new ApiException(400, "That conversation is not external.");
         var state = await GetExternalState(summary);
+        await state.Gate.WaitAsync();
+        try { await RefreshExternalState(state); }
+        finally { state.Gate.Release(); }
         return await ReadHistory(state, before, limit);
     }
 
@@ -163,6 +171,10 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            var result = await codex.Request("thread/read", new { threadId = summary.Id, includeTurns = false });
+            ApplyExternalThreadState(state, result.GetProperty("thread"));
+            if (IsActiveStatus(state.Status))
+                throw new ApiException(409, "This external Codex conversation is still active. Wait for Codex to finish before making it regular.");
             store.ImportConversation(state.Reference);
             state.External = false;
             state.Resumed = false;
@@ -384,8 +396,8 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         CapturePermissions(state, result);
         await Hydrate(state, thread);
         await ResolveModelSelection(state, result);
-        state.Status = ExternalStatus(thread.Field("status"));
-        state.ActiveTurnId = null;
+        ApplyExternalThreadState(state, thread);
+        state.ExternalRevision = ExternalRevision(thread);
 
         await gate.WaitAsync();
         try
@@ -395,6 +407,25 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
             return state;
         }
         finally { gate.Release(); }
+    }
+
+    private async Task RefreshExternalState(State state)
+    {
+        var result = await codex.Request("thread/read", new { threadId = state.Reference.Id, includeTurns = false });
+        var thread = result.GetProperty("thread");
+        var revision = ExternalRevision(thread);
+        if (revision != state.ExternalRevision)
+            await Hydrate(state, thread);
+        state.Reference = state.Reference with
+        {
+            Title = ExternalTitle(thread, state.Reference.Title),
+            WorkingDirectory = NonEmpty(thread.Text("cwd")) ?? state.Reference.WorkingDirectory,
+            Model = NonEmpty(thread.Text("model")) ?? state.Reference.Model,
+            ReasoningEffort = NonEmpty(thread.Text("reasoningEffort")) ?? state.Reference.ReasoningEffort,
+            LastMessageAt = Timestamp(thread.Field("updatedAt")) ?? state.Reference.LastMessageAt
+        };
+        ApplyExternalThreadState(state, thread);
+        state.ExternalRevision = revision;
     }
 
     public async Task<string[]> ActiveConversationIds()
@@ -840,7 +871,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                     AddTurn(state, turn);
         }
         // A restored process cannot claim a previous execution is still running.
-        if (!state.Resumed)
+        if (!state.Resumed && !state.External)
         {
             state.ActiveTurnId = null;
             state.Status = "idle";
@@ -1033,6 +1064,34 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         return title.Length <= 100 ? title : title[..97] + "...";
     }
 
+    private static void ApplyExternalThreadState(State state, JsonElement thread)
+    {
+        state.Status = ExternalStatus(thread.Field("status"));
+        state.ActiveTurnId = IsActiveStatus(state.Status)
+            ? ExternalTurnId(thread) ?? state.ActiveTurnId
+            : null;
+    }
+
+    private static string? ExternalTurnId(JsonElement thread)
+    {
+        var status = thread.Field("status");
+        return NonEmpty(status.Text("activeTurnId")) ?? NonEmpty(status.Text("turnId")) ?? NonEmpty(thread.Text("activeTurnId")) ??
+            (thread.Field("turns") is { ValueKind: JsonValueKind.Array } turns
+                ? turns.EnumerateArray().Reverse().Select(turn =>
+                    turn.Text("status") is "inProgress" or "running" ? NonEmpty(turn.Text("id")) : null).FirstOrDefault(value => value is not null)
+                : null);
+    }
+
+    private static string ExternalRevision(JsonElement thread)
+    {
+        var turns = thread.Field("turns");
+        var turnRevision = turns.ValueKind == JsonValueKind.Array
+            ? string.Join("|", turns.EnumerateArray().Select(turn =>
+                $"{turn.Text("id")}:{turn.Text("status")}:{turn.Field("items").GetRawText().Length}"))
+            : "";
+        return $"{thread.Text("updatedAt")}|{thread.Field("status").GetRawText()}|{turnRevision}";
+    }
+
     private static string ExternalStatus(JsonElement status) => status.Text("type", "external") switch
     {
         "active" => "running",
@@ -1124,7 +1183,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                 if (method == "account/rateLimits/updated") { usage.Update(parameters); continue; }
                 if (method == "pocketagent/disconnected")
                 {
-                    foreach (var state in states.Values)
+                    foreach (var state in states.Values.Concat(externalStates.Values).Distinct())
                     {
                         await state.Gate.WaitAsync(stoppingToken);
                         try
@@ -1138,7 +1197,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                     }
                     id = null;
                 }
-                else if (states.TryGetValue(id, out var state))
+                else if (states.TryGetValue(id, out var state) || externalStates.TryGetValue(id, out state))
                 {
                     await state.Gate.WaitAsync(stoppingToken);
                     try
