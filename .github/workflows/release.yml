@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pocketagent-release-${{ inputs.target }}-${{ github.ref_name }}
+  group: pocketagent-release-${{ inputs.target }}
   cancel-in-progress: false
 
 jobs:

@@ -4,6 +4,10 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.59 - 2026-12-11
+
+- Serialize GitHub Actions releases by platform across source branches so immutable platform tags cannot be claimed concurrently.
+
 ## 0.3.58 - 2026-12-11
 
 - Make the GitHub Actions release workflow derive the selected platform version from the checked-in project files.

@@ -15,6 +15,8 @@ test('release workflow is manually dispatched per platform and resolves its vers
   assert.match(workflow, /- Android/);
   assert.doesNotMatch(workflow, /inputs\.version/);
   assert.doesNotMatch(workflow, /^      version:/m);
+  assert.match(workflow, /group: pocketagent-release-\$\{\{ inputs\.target \}\}/);
+  assert.doesNotMatch(workflow, /group: pocketagent-release-\$\{\{ inputs\.target \}\}-\$\{\{ github\.ref_name \}\}/);
   assert.match(desktopJob, /Release\.ps1 -Target Desktop -Publish -Clean/);
   assert.match(androidJob, /Release\.ps1 -Target Android -CiSigning -Publish -Clean/);
   assert.match(workflow, /contents: write/);
