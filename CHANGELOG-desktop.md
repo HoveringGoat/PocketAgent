@@ -4,6 +4,10 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.60 - 2026-12-11
+
+- Include persisted Codex subagent threads, including Dot-spawned sessions, in the opt-in desktop external conversation list.
+
 ## 0.3.59 - 2026-12-11
 
 - Serialize GitHub Actions releases by platform across source branches so immutable platform tags cannot be claimed concurrently.

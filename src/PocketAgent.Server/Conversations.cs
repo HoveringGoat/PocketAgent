@@ -60,7 +60,10 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
     private readonly Dictionary<string, State> externalStates = [];
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<State>> readHydrations = [];
     private long lastPublished;
-    private static readonly string[] ExternalSourceKinds = ["cli", "vscode", "appServer", "exec", "unknown"];
+    private static readonly string[] ExternalSourceKinds = [
+        "cli", "vscode", "appServer", "exec", "unknown",
+        "subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther"
+    ];
 
     public static bool IsActiveStatus(string status) => status is "running" or "awaiting-input" or "starting" or "uncertain";
 

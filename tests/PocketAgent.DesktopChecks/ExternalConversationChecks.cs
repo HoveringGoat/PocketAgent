@@ -21,6 +21,7 @@ internal static class ExternalConversationChecks
             {
                 id = threadId,
                 name = "External refresh fixture",
+                source = new { subAgent = new { other = "guardian" } },
                 cwd = root,
                 model = "gpt-6.1-sol",
                 historyMode = "legacy",

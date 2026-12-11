@@ -13,6 +13,14 @@ const permissions = {
   sandbox: { type: permissionMode === 'full-access' ? 'dangerFullAccess' : 'workspaceWrite' },
   approvalPolicy: permissionMode === 'full-access' ? 'never' : 'on-request',
 };
+function sourceKind(thread) {
+  if (thread.source?.subAgent?.other) return 'subAgentOther';
+  if (thread.source?.subAgent?.review) return 'subAgentReview';
+  if (thread.source?.subAgent?.compact) return 'subAgentCompact';
+  if (thread.source?.subAgent?.threadSpawn) return 'subAgentThreadSpawn';
+  if (thread.source?.subAgent) return 'subAgent';
+  return 'vscode';
+}
 function checkPermissions(params, turn = false) {
   if (permissionMode === 'inherit') {
     if ('sandbox' in params || 'sandboxPolicy' in params || 'approvalPolicy' in params)
@@ -214,7 +222,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       break;
     }
     case 'thread/list':
-      reply({ data: Object.values(threads), nextCursor: null });
+      {
+        const sourceKinds = Array.isArray(params.sourceKinds) && params.sourceKinds.length
+          ? params.sourceKinds
+          : ['cli', 'vscode'];
+        reply({
+          data: Object.values(threads).filter((thread) => sourceKinds.includes(sourceKind(thread))),
+          nextCursor: null,
+        });
+      }
       break;
     case 'fixture/append-turn': {
       const thread = threads[params.threadId];
