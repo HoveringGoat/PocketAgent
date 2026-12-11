@@ -4,6 +4,15 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.57 - 2026-12-10
+
+- Add an opt-in desktop-only view of external Codex conversations, with read-only archive or explicit PocketAgent import actions. Imported conversations remain hidden from paired devices until device access is granted.
+- Refresh loaded external transcripts when Codex changes them, keep discovery independent of the one-second desktop refresh, refuse to import an active external thread, and keep external approvals/questions observation-only.
+
+## 0.3.54 - 2026-11-29
+
+- Require reviewer approval before the Windows release workflow builds and publishes an installer.
+
 ## 0.3.53 - 2026-11-29
 
 - Dismiss the desktop image viewer by clicking back in the main window.

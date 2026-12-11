@@ -26,6 +26,11 @@ internal static class ConversationUiChecks
             AutomationProperties.GetName(edit) != "Edit conversation" ||
             window.FindName("PinButton") is not null || window.FindName("AccessButton") is not null)
             throw new InvalidOperationException("Conversation actions must use the Edit conversation button.");
+        if (window.FindName("ShowExternalToggle") is not CheckBox externalToggle ||
+            AutomationProperties.GetName(externalToggle) != "Show external conversations" ||
+            externalToggle.IsChecked == true ||
+            window.FindName("ExternalConversationActions") is not StackPanel { Visibility: Visibility.Collapsed })
+            throw new InvalidOperationException("External Codex conversations must be opt-in and keep their actions hidden until an external row is selected.");
         var settings = (DesktopSettings)typeof(MainWindow).GetField("settings", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
         settings.StartServerOnLaunch = false;
         settings.CheckUpdatesOnStartup = false;
@@ -212,6 +217,14 @@ internal static class ConversationUiChecks
             Path.Combine(variant, "image-viewer-unsupported.png"), checkExpand: false);
         if (imageButton.Tag is not TextBlock { Text: "Viewed image: Tool screenshot" })
             throw new InvalidOperationException("Opening the thumbnail must show the decoded image and retain viewed state.");
+
+        using var requestParameters = JsonDocument.Parse("{\"command\":\"git status --short\",\"reason\":\"External approval\"}");
+        var externalRequest = new PendingRequest("external-request", "item/commandExecution/requestApproval", requestParameters.RootElement.Clone(), ["accept", "decline", "cancel"], true);
+        render.Invoke(window, [snapshot with { External = true, Requests = [externalRequest] }]);
+        var externalNotice = transcript.Children.OfType<Border>().Single(border => Equals(border.Tag, "transcript-notice"));
+        if (!Descendants(externalNotice).OfType<TextBlock>().Any(text => text.Text.StartsWith("External Codex request", StringComparison.Ordinal)) ||
+            Descendants(externalNotice).OfType<Button>().Any())
+            throw new InvalidOperationException("External pending requests must remain observable without desktop answer controls.");
     }
 
     private static void CheckImageDismissal(MainWindow owner, Action open, string screenshot, bool checkExpand)

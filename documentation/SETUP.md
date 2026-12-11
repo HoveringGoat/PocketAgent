@@ -83,6 +83,8 @@ Messages preserve user, assistant and activity roles. Assistant and user message
 
 ## Desktop conversations
 
+The Sessions page keeps external Codex work separate from PocketAgent by default. Turn on **Show external** to discover persisted Codex conversations started by the CLI, VS Code, or another local app-server client that shares this desktop's Codex home. External rows are marked and read-only: select **Make regular** to import one into PocketAgent, or **Archive** to move it to Codex's archived sessions. Selecting an external row refreshes its transcript from Codex, so turns added later in the same desktop session appear without restarting PocketAgent. External approvals and questions remain visible for observation but have no PocketAgent answer or interrupt controls. External discovery is throttled and cached independently from the normal one-second session refresh; if Codex history discovery is slow or unavailable, local PocketAgent conversations remain usable. **Make regular** rechecks Codex immediately and refuses an active thread until it is idle. Importing does not grant any paired device access; use **Edit conversation > Manage device access** if the conversation should appear on Android. The external discovery list is desktop-only and is never returned by the Android conversation API.
+
 Drag one PNG or JPEG from File Explorer over **Message Codex**. When the composer highlights and says **Drop image to attach**, release the file to preview it. You can edit the caption or remove the image before sending. If the hovered file is unsupported or a draft already has an image, the composer shows what to do.
 
 Copy an image or screenshot and paste it into **Message Codex** with Ctrl+V or the Paste menu. On Android, long-press the composer and choose **Paste**, or paste an image from a compatible keyboard. Check the thumbnail, choose **Remove image** if needed, then send it with or without a caption. Each draft holds one pasted image and keeps it until Send succeeds, you remove it, or you close the app. On Android, image paste requires desktop/server 0.3.45 or later. If you connect through a separate relay node, update it to 0.3.45 or later too so it can carry larger images. Remove the image to schedule the text.
@@ -107,6 +109,12 @@ The focused desktop conversation check uses the native WPF window and captures l
 
 ```powershell
 dotnet run --project tests/PocketAgent.DesktopChecks -c Release -- --conversation-ui
+```
+
+The focused external-conversation check verifies transcript refresh, active-thread import rejection, and successful idle import:
+
+```powershell
+dotnet run --project tests/PocketAgent.DesktopChecks -c Release -- --external-conversations
 ```
 
 The Android source check uses the pinned Gradle wrapper and JDK 17 or 21:
@@ -135,6 +143,8 @@ For a release, the expected path is the manually dispatched [Release workflow](.
 
 Android release signing uses the protected GitHub Actions `release` environment. That environment requires approval before the Android job receives `ANDROID_KEYSTORE_B64` and `ANDROID_KEYSTORE_PASSWORD`. The workflow restores the keystore only under the runner's temporary directory, signs with `scripts/Build-Android.ps1 -CiSigning`, and removes the temporary signing directory after the build. Configure the environment under **Settings > Environments > release** with a required reviewer; do not commit the keystore, password, or an unencrypted copy of either value. The local release path continues to use `%APPDATA%\PocketAgent\secrets\android-signing\pocketagent.jks` and its `password.dpapi` file by default. Set `POCKETAGENT_ANDROID_SIGNING_DIRECTORY` to use another durable location. The keystore contains the Android app's long-lived private signing identity; back up both local files securely because a different identity prevents Android upgrades and requires users to uninstall the previous app.
 
+Both release jobs wait for a required reviewer. Open the run and select **Review deployments**, then approve `windows-release` for Windows or `release` for Android. Manage reviewers under **Settings > Environments**. Keep the Android signing secrets in `release`.
+
 With **Check for updates on startup** enabled, a newer desktop release with a checksum is offered when conversations become idle. **Install update** opens the download window. **Later** and closing the prompt leave the update available in Settings and suppress repeat offers for that version until the next launch. With automatic installation enabled, the download starts once conversations are idle. A minimized window defers manual approval until it is restored. Manual and periodic checks continue to report availability in Settings.
 
 Desktop updates keep the main window open under a modal while the installer downloads and its SHA-256 checksum is verified. The modal shows a percentage when the download server supplies a content length. `UpdateDownloadDialog` receives progress over a per-update, current-user named pipe. The separately launched updater displays its own window before signaling readiness. The desktop checks for active work before downloading and again before authorizing installation and closing. An accepted startup offer stays queued if work begins during the download. The updater window stays visible during silent installation and restart, then closes after the launched desktop writes its version-matched startup confirmation. Preparation failures leave the desktop open. Install and startup failures leave a dismissible updater window with the log location documented below.
@@ -147,7 +157,7 @@ Open the completed run under **Actions → Dev builds** and download the Windows
 
 After both build jobs succeed, a cleanup job keeps the three newest `dev` runs with both artifacts available. It deletes build artifacts from runs older than those three. Newer partial runs keep their available artifacts so a failed build job can be retried. Run history and logs remain available. Artifacts also expire under the repository's age-based retention setting.
 
-The build jobs use read-only repository permissions. The cleanup job uses the workflow token with Actions write permission to delete artifacts. The release workflow uses the automatic `GITHUB_TOKEN` with `contents: write` only in the selected platform job. The Android job is the only job attached to the protected `release` environment, and the desktop job never receives Android signing secrets. Release runs are limited by the workflow to `main` and `dev`; protect those branches and release tags in GitHub repository settings. Dev artifacts remain ordinary public Actions artifacts, while published platform files are immutable, versioned GitHub release assets.
+The build jobs use read-only repository permissions. The cleanup job uses the workflow token with Actions write permission to delete artifacts. The release workflow uses the automatic `GITHUB_TOKEN` with `contents: write` in the selected platform job after environment approval. Release runs are limited by the workflow to `main` and `dev`. Protect those branches and release tags in GitHub repository settings. Dev artifacts remain ordinary public Actions artifacts, while published platform files are immutable, versioned GitHub release assets.
 
 ## Android app updates
 

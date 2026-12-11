@@ -38,6 +38,11 @@ internal static class Program
                 ConversationResetChecks.Run(root);
                 return 0;
             }
+            if (Environment.GetCommandLineArgs().Contains("--external-conversations", StringComparer.OrdinalIgnoreCase))
+            {
+                ExternalConversationChecks.Run(root);
+                return 0;
+            }
             if (Environment.GetCommandLineArgs().Contains("--update-status", StringComparer.OrdinalIgnoreCase))
             {
                 UpdateStatusChecks.Run();

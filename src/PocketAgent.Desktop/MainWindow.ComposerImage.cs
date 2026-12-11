@@ -188,6 +188,7 @@ public partial class MainWindow
         if (SendButton is null || ScheduleButton is null) return;
         var image = SelectedComposerImage;
         var canSubmit = !sending && conversation is { Archived: false } current && current.Id == selected &&
+            !current.External &&
             !loadingComposerImages.Contains(current.Id) &&
             current.Status is not ("starting" or "uncertain" or "disconnected");
         var hasText = !string.IsNullOrWhiteSpace(Composer.Text);

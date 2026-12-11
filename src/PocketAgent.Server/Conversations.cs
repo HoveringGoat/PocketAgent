@@ -6,8 +6,8 @@ namespace PocketAgent;
 public sealed record DisplayImage(string Id, string Source, string AltText, string? MimeType = null);
 public sealed record DisplayItem(string Id, string Type, string Text, string Detail, string Status, DateTimeOffset? Timestamp = null, string? ClientMessageId = null, DisplayImage[]? Images = null);
 public sealed record PendingRequest(string Id, string Method, JsonElement Parameters, string[] Decisions, bool Supported);
-public sealed record ConversationSummary(string Id, string Title, DateTimeOffset CreatedAt, string Status, string Repository, string WorkingDirectory, string HostName, string? Model, bool Archived, string? ReasoningEffort = null, bool Pinned = false, DateTimeOffset? LastMessageAt = null);
-public sealed record ConversationSnapshot(string Id, string Title, string Status, string? ActiveTurnId, DisplayItem[] Items, PendingRequest[] Requests, string? Error, string Repository, string WorkingDirectory, string HostName, string PermissionMode, string? SandboxMode, string? ApprovalPolicy, DateTimeOffset? ActiveTurnStartedAt, long? LastWorkDurationMs, string? Model, bool Archived, string? ReasoningEffort = null, bool HistoryTruncated = false, string? HistoryBefore = null, bool Pinned = false, DateTimeOffset? LastMessageAt = null)
+public sealed record ConversationSummary(string Id, string Title, DateTimeOffset CreatedAt, string Status, string Repository, string WorkingDirectory, string HostName, string? Model, bool Archived, string? ReasoningEffort = null, bool Pinned = false, DateTimeOffset? LastMessageAt = null, bool External = false);
+public sealed record ConversationSnapshot(string Id, string Title, string Status, string? ActiveTurnId, DisplayItem[] Items, PendingRequest[] Requests, string? Error, string Repository, string WorkingDirectory, string HostName, string PermissionMode, string? SandboxMode, string? ApprovalPolicy, DateTimeOffset? ActiveTurnStartedAt, long? LastWorkDurationMs, string? Model, bool Archived, string? ReasoningEffort = null, bool HistoryTruncated = false, string? HistoryBefore = null, bool Pinned = false, DateTimeOffset? LastMessageAt = null, bool External = false)
 {
     public bool SupportsImageAttachments => true;
 }
@@ -24,9 +24,10 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
     private static readonly TimeSpan InactiveConversationAge = TimeSpan.FromDays(7);
     private static readonly TimeSpan HeartbeatDelay = TimeSpan.FromMinutes(5);
     private const string HeartbeatPrompt = "update requested";
-    private sealed class State(ConversationReference reference)
+    private sealed class State(ConversationReference reference, bool external = false)
     {
         public ConversationReference Reference { get; set; } = reference;
+        public bool External { get; set; } = external;
         public string Status { get; set; } = "idle";
         public string? ActiveTurnId { get; set; }
         public string? Error { get; set; }
@@ -39,6 +40,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         public long? LastWorkDurationMs { get; set; }
         public bool Hydrating { get; set; }
         public bool HasWork { get; set; }
+        public string? ExternalRevision { get; set; }
         public string? ActivePrompt { get; set; }
         public string? SourceDeviceId { get; set; }
         public string? ScheduledMessageId { get; set; }
@@ -55,8 +57,10 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
     private int turnsStarting;
     private bool restarting;
     private readonly Dictionary<string, State> states = [];
+    private readonly Dictionary<string, State> externalStates = [];
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<State>> readHydrations = [];
     private long lastPublished;
+    private static readonly string[] ExternalSourceKinds = ["cli", "vscode", "appServer", "exec", "unknown"];
 
     public static bool IsActiveStatus(string status) => status is "running" or "awaiting-input" or "starting" or "uncertain";
 
@@ -89,6 +93,105 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                 states.TryGetValue(reference.Id, out var state) ? state.Status : "saved", Path.GetFileName(reference.WorkingDirectory), reference.WorkingDirectory, Environment.MachineName, reference.Model, reference.Archived, reference.ReasoningEffort, reference.Pinned, reference.LastMessageAt)).ToArray();
         }
         finally { gate.Release(); }
+    }
+
+    public async Task<ConversationSummary[]> ListExternal()
+    {
+        await codex.EnsureStarted();
+        var owned = store.Conversations(true).Select(reference => reference.Id).ToHashSet(StringComparer.Ordinal);
+        var summaries = new List<ConversationSummary>();
+        string? cursor = null;
+        do
+        {
+            var result = await codex.Request("thread/list", new
+            {
+                cursor,
+                limit = 100,
+                sortKey = "updated_at",
+                sourceKinds = ExternalSourceKinds,
+                archived = false
+            });
+            if (result.Field("data") is { ValueKind: JsonValueKind.Array } data)
+            {
+                foreach (var thread in data.EnumerateArray())
+                {
+                    var id = thread.Text("id");
+                    if (id.Length == 0 || owned.Contains(id) || thread.Field("ephemeral").ValueKind == JsonValueKind.True) continue;
+                    var workingDirectory = NonEmpty(thread.Text("cwd")) ?? settings.RepositoryPath;
+                    var created = Timestamp(thread.Field("createdAt")) ?? DateTimeOffset.UtcNow;
+                    var updated = Timestamp(thread.Field("updatedAt"));
+                    summaries.Add(new(id, ExternalTitle(thread), created, ExternalStatus(thread.Field("status")),
+                        Path.GetFileName(workingDirectory), workingDirectory, Environment.MachineName,
+                        NonEmpty(thread.Text("model")), false, NonEmpty(thread.Text("reasoningEffort")), false, updated, true));
+                }
+            }
+            cursor = result.Text("nextCursor") is { Length: > 0 } next ? next : null;
+        } while (cursor is not null);
+        return summaries.OrderByDescending(summary => summary.LastMessageAt ?? summary.CreatedAt).ThenBy(summary => summary.Id, StringComparer.Ordinal).ToArray();
+    }
+
+    public async Task<ConversationSnapshot> GetExternal(ConversationSummary summary)
+    {
+        if (!summary.External) throw new ApiException(400, "That conversation is not external.");
+        var state = await GetExternalState(summary);
+        await state.Gate.WaitAsync();
+        try
+        {
+            await RefreshExternalState(state);
+            return Snapshot(state);
+        }
+        finally { state.Gate.Release(); }
+    }
+
+    public async Task<ConversationHistoryPage> ExternalHistory(ConversationSummary summary, string? before, int limit)
+    {
+        if (!summary.External) throw new ApiException(400, "That conversation is not external.");
+        var state = await GetExternalState(summary);
+        await state.Gate.WaitAsync();
+        try { await RefreshExternalState(state); }
+        finally { state.Gate.Release(); }
+        return await ReadHistory(state, before, limit);
+    }
+
+    public async Task ArchiveExternal(ConversationSummary summary)
+    {
+        if (!summary.External) throw new ApiException(400, "That conversation is not external.");
+        await codex.EnsureStarted();
+        await codex.Request("thread/archive", new { threadId = summary.Id });
+        await gate.WaitAsync();
+        try { externalStates.Remove(summary.Id); }
+        finally { gate.Release(); }
+        logger.LogInformation("Archived external Codex conversation {ConversationId}.", summary.Id);
+    }
+
+    public async Task<ConversationSnapshot> AdoptExternal(ConversationSummary summary)
+    {
+        if (!summary.External) throw new ApiException(400, "That conversation is not external.");
+        var state = await GetExternalState(summary);
+        await state.Gate.WaitAsync();
+        try
+        {
+            var result = await codex.Request("thread/read", new { threadId = summary.Id, includeTurns = false });
+            ApplyExternalThreadState(state, result.GetProperty("thread"));
+            if (IsActiveStatus(state.Status))
+                throw new ApiException(409, "This external Codex conversation is still active. Wait for Codex to finish before making it regular.");
+            store.ImportConversation(state.Reference);
+            state.External = false;
+            state.Resumed = false;
+            state.Status = "idle";
+            state.ActiveTurnId = null;
+        }
+        finally { state.Gate.Release(); }
+
+        await gate.WaitAsync();
+        try
+        {
+            externalStates.Remove(summary.Id);
+            states[summary.Id] = state;
+        }
+        finally { gate.Release(); }
+        await publisher.Changed(summary.Id);
+        return await Get(summary.Id);
     }
 
     public async Task<ConversationSnapshot> Create(string title, string? workingDirectory = null, string? model = null, string? reasoningEffort = null, string? deviceId = null)
@@ -198,6 +301,11 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
     {
         RequireAccess(id, deviceId);
         var state = await GetState(id).ConfigureAwait(false);
+        return await ReadHistory(state, before, limit);
+    }
+
+    private async Task<ConversationHistoryPage> ReadHistory(State state, string? before, int limit)
+    {
         await state.Gate.WaitAsync();
         try
         {
@@ -263,9 +371,61 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         try
         {
             if (states.TryGetValue(id, out var existing)) return existing;
+            if (externalStates.TryGetValue(id, out var external)) return external;
         }
         finally { gate.Release(); }
         return await readHydrations.GetOrAdd(id, HydrateForRead).ConfigureAwait(false);
+    }
+
+    private async Task<State> GetExternalState(ConversationSummary summary)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (externalStates.TryGetValue(summary.Id, out var existing)) return existing;
+        }
+        finally { gate.Release(); }
+
+        await codex.EnsureStarted();
+        var result = await codex.Request("thread/read", new { threadId = summary.Id, includeTurns = false });
+        var thread = result.GetProperty("thread");
+        var workingDirectory = NonEmpty(thread.Text("cwd")) ?? summary.WorkingDirectory;
+        var reference = new ConversationReference(summary.Id, ExternalTitle(thread, summary.Title), summary.CreatedAt, workingDirectory,
+            NonEmpty(thread.Text("model")) ?? summary.Model, false, NonEmpty(thread.Text("reasoningEffort")), false, summary.LastMessageAt);
+        var state = new State(reference, true);
+        CapturePermissions(state, result);
+        await Hydrate(state, thread);
+        await ResolveModelSelection(state, result);
+        ApplyExternalThreadState(state, thread);
+        state.ExternalRevision = ExternalRevision(thread);
+
+        await gate.WaitAsync();
+        try
+        {
+            if (externalStates.TryGetValue(summary.Id, out var existing)) return existing;
+            externalStates[summary.Id] = state;
+            return state;
+        }
+        finally { gate.Release(); }
+    }
+
+    private async Task RefreshExternalState(State state)
+    {
+        var result = await codex.Request("thread/read", new { threadId = state.Reference.Id, includeTurns = false });
+        var thread = result.GetProperty("thread");
+        var revision = ExternalRevision(thread);
+        if (revision != state.ExternalRevision)
+            await Hydrate(state, thread);
+        state.Reference = state.Reference with
+        {
+            Title = ExternalTitle(thread, state.Reference.Title),
+            WorkingDirectory = NonEmpty(thread.Text("cwd")) ?? state.Reference.WorkingDirectory,
+            Model = NonEmpty(thread.Text("model")) ?? state.Reference.Model,
+            ReasoningEffort = NonEmpty(thread.Text("reasoningEffort")) ?? state.Reference.ReasoningEffort,
+            LastMessageAt = Timestamp(thread.Field("updatedAt")) ?? state.Reference.LastMessageAt
+        };
+        ApplyExternalThreadState(state, thread);
+        state.ExternalRevision = revision;
     }
 
     public async Task<string[]> ActiveConversationIds()
@@ -282,6 +442,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            if (state.External) return;
             if (state.ActiveTurnId is null || state.Status is not ("running" or "awaiting-input") || state.Requests.Count > 0)
                 return;
             var now = DateTimeOffset.UtcNow;
@@ -325,6 +486,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state);
             store.RenameConversation(id, title.Trim());
             state.Reference = state.Reference with { Title = title.Trim() };
@@ -354,6 +516,11 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         if (state.Reference.Archived) throw new ApiException(409, "Restore this conversation before changing it or sending messages.");
     }
 
+    private static void RequirePocketAgentConversation(State state)
+    {
+        if (state.External) throw new ApiException(409, "External Codex conversations are read-only until they are made regular.");
+    }
+
     public void RequireAccess(string id, string? deviceId)
     {
         if (deviceId is null) return;
@@ -373,6 +540,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state); RequireIdle(state);
             var option = await ValidateModel(model);
             var previous = state.Reference.ReasoningEffort;
@@ -392,6 +560,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state);
             RequireIdle(state);
             var option = await ValidateModel(model);
@@ -414,6 +583,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state); RequireIdle(state);
             if (effort is not null) await ValidateReasoning(state.Reference.Model, effort);
             store.SetReasoningEffort(id, effort);
@@ -435,6 +605,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                 await state.Gate.WaitAsync();
                 try
                 {
+                    RequirePocketAgentConversation(state);
                     RequireIdle(state);
                     store.SetArchived(id, archived);
                     state.Reference = state.Reference with { Archived = archived };
@@ -495,6 +666,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state);
             store.SetPinned(id, pinned);
             state.Reference = state.Reference with { Pinned = pinned };
@@ -530,6 +702,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             RequireUnarchived(state);
             if (expectedTurnId is not null)
             {
@@ -608,6 +781,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             if (state.ActiveTurnId is null)
                 throw new ApiException(409, "There is no confirmed active turn to interrupt.");
             await codex.Request("turn/interrupt", new { threadId = id, turnId = state.ActiveTurnId });
@@ -623,6 +797,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         await state.Gate.WaitAsync();
         try
         {
+            RequirePocketAgentConversation(state);
             if (!state.Requests.TryGetValue(requestId, out var entry) || !entry.Request.Supported)
                 throw new ApiException(409, "This request was resolved, is stale, or is unsupported.");
             object response;
@@ -711,7 +886,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                     AddTurn(state, turn);
         }
         // A restored process cannot claim a previous execution is still running.
-        if (!state.Resumed)
+        if (!state.Resumed && !state.External)
         {
             state.ActiveTurnId = null;
             state.Status = "idle";
@@ -727,7 +902,9 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
         end ??= completed && !state.Hydrating ? DateTimeOffset.UtcNow : null;
         long? duration = turn.Field("durationMs").TryGetInt64Safe(out var milliseconds) ? Math.Max(0, milliseconds) :
             start is not null && end is not null ? Math.Max(0, (long)(end - start).Value.TotalMilliseconds) : null;
-        var times = store.RememberTurn(state.Reference.Id, turn.Text("id"), start, end, duration);
+        var times = state.External
+            ? (Start: start, End: end, Duration: duration)
+            : store.RememberTurn(state.Reference.Id, turn.Text("id"), start, end, duration);
         if (completed) state.LastWorkDurationMs = times.Duration;
         else state.ActiveTurnStartedAt = times.Start;
         var items = turn.Field("items");
@@ -764,10 +941,15 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
             item = item with { ClientMessageId = pending.Id };
         }
         var existingTime = index >= 0 ? state.Items[index].Timestamp : null;
-        item = item with { Timestamp = existingTime ?? store.RememberTimestamp(state.Reference.Id, item.Id, item.Timestamp ?? (state.Hydrating ? null : DateTimeOffset.UtcNow)) };
+        item = item with
+        {
+            Timestamp = existingTime ?? (state.External
+                ? item.Timestamp ?? (state.Hydrating ? null : DateTimeOffset.UtcNow)
+                : store.RememberTimestamp(state.Reference.Id, item.Id, item.Timestamp ?? (state.Hydrating ? null : DateTimeOffset.UtcNow)))
+        };
         if (item.Type is "userMessage" or "agentMessage")
         {
-            store.RememberMessageTimestamp(state.Reference.Id, item.Timestamp);
+            if (!state.External) store.RememberMessageTimestamp(state.Reference.Id, item.Timestamp);
             if (item.Timestamp is { } messageTime && (state.Reference.LastMessageAt is null || messageTime > state.Reference.LastMessageAt))
                 state.Reference = state.Reference with { LastMessageAt = messageTime };
         }
@@ -888,8 +1070,51 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
             items, state.Requests.Values.Select(entry => entry.Request).ToArray(), state.Error, Path.GetFileName(state.Reference.WorkingDirectory), state.Reference.WorkingDirectory, Environment.MachineName,
             settings.PermissionMode, state.SandboxMode, state.ApprovalPolicy, state.ActiveTurnId is null ? null : state.ActiveTurnStartedAt, state.LastWorkDurationMs,
             state.Reference.Model ?? state.EffectiveModel, state.Reference.Archived, state.Reference.ReasoningEffort ?? state.EffectiveEffort,
-            historyTruncated, historyTruncated ? state.Items[first].Id : null, state.Reference.Pinned, state.Reference.LastMessageAt);
+            historyTruncated, historyTruncated ? state.Items[first].Id : null, state.Reference.Pinned, state.Reference.LastMessageAt, state.External);
     }
+
+    private static string ExternalTitle(JsonElement thread, string? fallback = null)
+    {
+        var title = NonEmpty(thread.Text("name")) ?? NonEmpty(thread.Text("preview")) ?? NonEmpty(fallback) ?? "External conversation";
+        return title.Length <= 100 ? title : title[..97] + "...";
+    }
+
+    private static void ApplyExternalThreadState(State state, JsonElement thread)
+    {
+        state.Status = state.Requests.Count > 0 ? "awaiting-input" : ExternalStatus(thread.Field("status"));
+        state.ActiveTurnId = IsActiveStatus(state.Status)
+            ? ExternalTurnId(thread) ?? state.ActiveTurnId
+            : null;
+    }
+
+    private static string? ExternalTurnId(JsonElement thread)
+    {
+        var status = thread.Field("status");
+        return NonEmpty(status.Text("activeTurnId")) ?? NonEmpty(status.Text("turnId")) ?? NonEmpty(thread.Text("activeTurnId")) ??
+            (thread.Field("turns") is { ValueKind: JsonValueKind.Array } turns
+                ? turns.EnumerateArray().Reverse().Select(turn =>
+                    turn.Text("status") is "inProgress" or "running" ? NonEmpty(turn.Text("id")) : null).FirstOrDefault(value => value is not null)
+                : null);
+    }
+
+    private static string ExternalRevision(JsonElement thread)
+    {
+        var turns = thread.Field("turns");
+        var turnRevision = turns.ValueKind == JsonValueKind.Array
+            ? string.Join("|", turns.EnumerateArray().Select(turn =>
+                $"{turn.Text("id")}:{turn.Text("status")}:{turn.Field("items").GetRawText().Length}"))
+            : "";
+        return $"{thread.Text("updatedAt")}|{thread.Field("status").GetRawText()}|{turnRevision}";
+    }
+
+    private static string ExternalStatus(JsonElement status) => status.Text("type", "external") switch
+    {
+        "active" => "running",
+        "systemError" => "failed",
+        "idle" => "idle",
+        "notLoaded" => "external",
+        var value => value.Length == 0 ? "external" : value
+    };
 
     private static bool IsEmbeddedImage(DisplayImage image) => image.Source.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase);
 
@@ -973,7 +1198,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                 if (method == "account/rateLimits/updated") { usage.Update(parameters); continue; }
                 if (method == "pocketagent/disconnected")
                 {
-                    foreach (var state in states.Values)
+                    foreach (var state in states.Values.Concat(externalStates.Values).Distinct())
                     {
                         await state.Gate.WaitAsync(stoppingToken);
                         try
@@ -987,7 +1212,7 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
                     }
                     id = null;
                 }
-                else if (states.TryGetValue(id, out var state))
+                else if (states.TryGetValue(id, out var state) || externalStates.TryGetValue(id, out state))
                 {
                     await state.Gate.WaitAsync(stoppingToken);
                     try

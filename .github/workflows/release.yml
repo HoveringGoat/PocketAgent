@@ -27,6 +27,8 @@ jobs:
     name: Publish Windows desktop release
     if: inputs.target == 'Desktop'
     runs-on: windows-2025
+    environment:
+      name: windows-release
     permissions:
       contents: write
     steps:
