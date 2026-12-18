@@ -1403,14 +1403,11 @@ public partial class MainWindow : Window
         if (snapshot.Items.Length == 0) Transcript.Children.Add(new TextBlock { Text = "Send a message to start working.", Margin = new Thickness(12) });
         var start = snapshot.Items.Length;
         var characters = 0;
-        var newestItemIsOversized = snapshot.Items.Length > 0 && ItemCharacterCount(snapshot.Items[^1]) > MaxRenderedCharacters;
-        while (start > 0 && snapshot.Items[start - 1].Text.Length + snapshot.Items[start - 1].Detail.Length <= MaxRenderedCharacters - characters && snapshot.Items.Length - start < MaxRenderedItems)
+        while (start > 0 && RenderedCharacterCount(snapshot.Items[start - 1]) <= MaxRenderedCharacters - characters && snapshot.Items.Length - start < MaxRenderedItems)
         {
-            characters += snapshot.Items[start - 1].Text.Length + snapshot.Items[start - 1].Detail.Length;
+            characters += RenderedCharacterCount(snapshot.Items[start - 1]);
             start--;
         }
-        if (newestItemIsOversized && start == snapshot.Items.Length)
-            start--;
         if (start > 0)
             Transcript.Children.Add(new TextBlock { Text = "Earlier messages are hidden in this view to keep the desktop responsive. They remain in the conversation history.", Foreground = Brushes.DarkSeaGreen, Margin = new Thickness(12, 8, 12, 12) });
 
@@ -1619,6 +1616,10 @@ public partial class MainWindow : Window
         item.Detail.Length == 0 ? item.Text : item.Text + Environment.NewLine + Environment.NewLine + item.Detail;
 
     private static int ItemCharacterCount(DisplayItem item) => checked(item.Text.Length + item.Detail.Length);
+
+    private static int RenderedCharacterCount(DisplayItem item) => ItemCharacterCount(item) > MaxRenderedCharacters
+        ? MaxOversizedPreviewCharacters
+        : ItemCharacterCount(item);
 
     private static string DisplayType(DisplayItem item) => item.Type switch
     {
