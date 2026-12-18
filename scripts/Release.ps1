@@ -177,6 +177,9 @@ function Assert-ReleaseSource([string]$commit) {
     if ($status.Count -gt 0) { throw 'The worktree is still dirty after release preparation. Refusing to publish uncommitted source.' }
 
     $branch = Get-CurrentBranch
+    if ($branch -ne 'main') {
+        throw "Publishing releases must run from main, not $branch."
+    }
     if ($CommitChanges) {
         Invoke-Checked 'git' @('push', 'origin', $branch) "Git could not push release commit $commit to origin/$branch."
     }

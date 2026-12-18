@@ -17,8 +17,6 @@ public sealed record AnswerRequest(string? Decision, Dictionary<string, string[]
 public sealed class Conversations(CodexConnection codex, LocalStore store, ProgressPublisher publisher, HostSettings settings, ProviderUsage usage, WorkspaceDirectories directories, ProviderDiagnostics diagnostics, ILogger<Conversations> logger) : BackgroundService
 {
     private const int MaxSnapshotItems = 200;
-    private const int MaxSnapshotText = 8_000;
-    private const int MaxSnapshotDetail = 16_000;
     private const int DefaultHistoryPageSize = 50;
     private const int MaxHistoryPageSize = 100;
     private static readonly TimeSpan InactiveConversationAge = TimeSpan.FromDays(7);
@@ -1123,14 +1121,10 @@ public sealed class Conversations(CodexConnection codex, LocalStore store, Progr
 
     private static DisplayItem Bounded(DisplayItem item) => item with
     {
-        Text = Limit(item.Text, MaxSnapshotText),
-        Detail = Limit(item.Detail, MaxSnapshotDetail),
         Images = item.Type == "userMessage" ? item.Images?.Select(image => IsEmbeddedImage(image)
             ? image with { Source = MessageImage.ReferencePrefix + image.Id, AltText = image.AltText.Length == 0 ? "Pasted image" : image.AltText }
             : image).ToArray() : item.Images
     };
-
-    private static string Limit(string value, int length) => value.Length <= length ? value : value[..length] + "\n[output truncated]";
 
     private static DateTimeOffset? Timestamp(JsonElement value) => value.TryGetInt64Safe(out var seconds) && seconds > 0 && seconds < 253402300799 ? DateTimeOffset.FromUnixTimeSeconds(seconds) : null;
 

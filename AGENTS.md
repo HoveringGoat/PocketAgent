@@ -56,7 +56,7 @@
 - For every UI change, verify the supported minimum window size and at least one larger/resized layout; no control, label, tab, icon, or status surface may be clipped, overlap another element, or become unreachable. Exercise long labels and overflow paths, inspect screenshots or equivalent visual evidence for each touched page, and treat any visible clipping or overlap as a release blocker.
 - Keep linting, formatting, and warnings clean on touched files before handoff.
 - Record validation commands that were run and call out environment limitations that affect verification.
-- Increment the patch once per completed change set after the initial 0.1.0 milestone.
+- A platform's patch version may be bumped for a completed change set, but only if its current project version matches its most recently published version. If the current version is already ahead of the latest published version, keep it unchanged.
 - When a change may warrant a minor or major version bump, suggest that classification to the user, but do not choose or apply a minor/major bump without explicit user approval. Apply the user-selected version consistently across version files, changelogs, release notes, and artifacts.
 
 ## Deployment standards

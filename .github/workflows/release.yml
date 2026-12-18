@@ -39,8 +39,8 @@ jobs:
         env:
           RELEASE_REF: ${{ github.ref_name }}
         run: |
-          if ($env:RELEASE_REF -notin @('main', 'dev')) {
-            throw "Releases must run from main or dev, not $env:RELEASE_REF."
+          if ($env:RELEASE_REF -notin @('main')) {
+            throw "Releases must run from main, not $env:RELEASE_REF."
           }
       - name: Build and publish desktop release
         shell: pwsh
@@ -69,8 +69,8 @@ jobs:
         env:
           RELEASE_REF: ${{ github.ref_name }}
         run: |
-          if ($env:RELEASE_REF -notin @('main', 'dev')) {
-            throw "Releases must run from main or dev, not $env:RELEASE_REF."
+          if ($env:RELEASE_REF -notin @('main')) {
+            throw "Releases must run from main, not $env:RELEASE_REF."
           }
           if (!$env:ANDROID_HOME) {
             throw 'The hosted runner did not provide ANDROID_HOME.'

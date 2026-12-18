@@ -43,6 +43,11 @@ internal static class Program
                 ExternalConversationChecks.Run(root);
                 return 0;
             }
+            if (Environment.GetCommandLineArgs().Contains("--long-output", StringComparer.OrdinalIgnoreCase))
+            {
+                LongOutputChecks.Run();
+                return 0;
+            }
             if (Environment.GetCommandLineArgs().Contains("--update-status", StringComparer.OrdinalIgnoreCase))
             {
                 UpdateStatusChecks.Run();

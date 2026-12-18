@@ -28,6 +28,7 @@ public partial class MainWindow : Window
     // Codex; this is only a rendering budget for the desktop view.
     private const int MaxRenderedItems = 400;
     private const int MaxRenderedCharacters = 300_000;
+    private const int MaxOversizedPreviewCharacters = 12_000;
     private static readonly TimeSpan ExternalConversationRefreshInterval = TimeSpan.FromSeconds(5);
     private DesktopSettings settings = new();
     private WebApplication? relay;
@@ -1402,9 +1403,9 @@ public partial class MainWindow : Window
         if (snapshot.Items.Length == 0) Transcript.Children.Add(new TextBlock { Text = "Send a message to start working.", Margin = new Thickness(12) });
         var start = snapshot.Items.Length;
         var characters = 0;
-        while (start > 0 && snapshot.Items[start - 1].Text.Length + snapshot.Items[start - 1].Detail.Length <= MaxRenderedCharacters - characters && snapshot.Items.Length - start < MaxRenderedItems)
+        while (start > 0 && RenderedCharacterCount(snapshot.Items[start - 1]) <= MaxRenderedCharacters - characters && snapshot.Items.Length - start < MaxRenderedItems)
         {
-            characters += snapshot.Items[start - 1].Text.Length + snapshot.Items[start - 1].Detail.Length;
+            characters += RenderedCharacterCount(snapshot.Items[start - 1]);
             start--;
         }
         if (start > 0)
@@ -1419,6 +1420,13 @@ public partial class MainWindow : Window
                 var minute = timestamp.LocalDateTime.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
                 if (minute != lastMinute) Transcript.Children.Add(new TextBlock { Text = timestamp.LocalDateTime.ToString("t"), FontSize = 11, Foreground = Brushes.DarkSeaGreen, Margin = new Thickness(8, 5, 0, 5) });
                 lastMinute = minute;
+            }
+            if (ItemCharacterCount(item) > MaxRenderedCharacters)
+            {
+                renderedRowState[item.Id] = item;
+                RenderOversizedItem(item);
+                foreach (var image in item.Images ?? []) RenderImage(item, image, snapshot);
+                continue;
             }
             if (item.Type is not "userMessage" and not "agentMessage")
             {
@@ -1498,6 +1506,128 @@ public partial class MainWindow : Window
         }
         return true;
     }
+
+    private void RenderOversizedItem(DisplayItem item)
+    {
+        var fullOutput = FullOutput(item);
+        var preview = fullOutput[..Math.Min(fullOutput.Length, MaxOversizedPreviewCharacters)] +
+            (fullOutput.Length > MaxOversizedPreviewCharacters ? "\n\n[Preview shortened. Open or copy full output to view everything.]" : "");
+        var panel = new StackPanel { Margin = new Thickness(8, 8, 8, 12) };
+        panel.Children.Add(new TextBlock
+        {
+            Text = $"Large {DisplayType(item)} ({fullOutput.Length:N0} characters) - showing a bounded preview.",
+            Foreground = Brushes.DarkSeaGreen,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 6)
+        });
+        if (item.Type == "agentMessage")
+        {
+            var markdown = new StackPanel();
+            TranscriptMarkdown.Render(markdown, preview);
+            panel.Children.Add(markdown);
+        }
+        else
+        {
+            var text = TranscriptMarkdown.ReadOnlyText(preview, Brushes.LightGreen);
+            text.MaxHeight = 300;
+            panel.Children.Add(text);
+        }
+
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
+        var open = new Button { Content = "Open full output", Margin = new Thickness(0, 0, 8, 0), Padding = new Thickness(10, 4, 10, 4) };
+        var copy = new Button { Content = "Copy full output", Padding = new Thickness(10, 4, 10, 4) };
+        AutomationProperties.SetName(open, $"Open full output: {item.Id}");
+        AutomationProperties.SetName(copy, $"Copy full output: {item.Id}");
+        open.Click += (_, _) => ShowFullOutput(item);
+        copy.Click += (_, _) => CopyFullOutput(fullOutput);
+        actions.Children.Add(open);
+        actions.Children.Add(copy);
+        panel.Children.Add(actions);
+        Transcript.Children.Add(new Border
+        {
+            Child = panel,
+            Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#19271F")),
+            BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#47604B")),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Margin = new Thickness(0, 0, 0, 10)
+        });
+    }
+
+    private void ShowFullOutput(DisplayItem item)
+    {
+        var fullOutput = FullOutput(item);
+        var viewer = new TextBox
+        {
+            Text = fullOutput,
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Foreground = Brushes.LightGreen,
+            Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#19271F")),
+            BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#47604B")),
+            Padding = new Thickness(8)
+        };
+        var copy = new Button { Content = "Copy full output", Padding = new Thickness(10, 4, 10, 4), HorizontalAlignment = HorizontalAlignment.Left };
+        var close = new Button { Content = "Close", IsCancel = true, Padding = new Thickness(10, 4, 10, 4), HorizontalAlignment = HorizontalAlignment.Right };
+        AutomationProperties.SetName(copy, "Copy full output");
+        AutomationProperties.SetName(close, "Close full output");
+        var actions = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+        DockPanel.SetDock(close, Dock.Right);
+        actions.Children.Add(close);
+        actions.Children.Add(copy);
+        var panel = new DockPanel { Margin = new Thickness(16) };
+        DockPanel.SetDock(actions, Dock.Bottom);
+        panel.Children.Add(actions);
+        panel.Children.Add(viewer);
+        var dialog = new Window
+        {
+            Title = $"Full output - {DisplayType(item)}",
+            Owner = this,
+            Content = panel,
+            Width = 900,
+            Height = 640,
+            MinWidth = 520,
+            MinHeight = 360,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#101A14"))
+        };
+        copy.Click += (_, _) => CopyFullOutput(fullOutput);
+        dialog.ShowDialog();
+    }
+
+    private void CopyFullOutput(string output)
+    {
+        try
+        {
+            Clipboard.SetText(output);
+            ErrorDisplay.Text = "Full output copied.";
+        }
+        catch (Exception exception)
+        {
+            DesktopDiagnostics.LogException("clipboard", exception);
+            ErrorDisplay.Text = "Could not copy the full output.";
+        }
+    }
+
+    private static string FullOutput(DisplayItem item) => item.Text.Length == 0 ? item.Detail :
+        item.Detail.Length == 0 ? item.Text : item.Text + Environment.NewLine + Environment.NewLine + item.Detail;
+
+    private static int ItemCharacterCount(DisplayItem item) => checked(item.Text.Length + item.Detail.Length);
+
+    private static int RenderedCharacterCount(DisplayItem item) => ItemCharacterCount(item) > MaxRenderedCharacters
+        ? MaxOversizedPreviewCharacters
+        : ItemCharacterCount(item);
+
+    private static string DisplayType(DisplayItem item) => item.Type switch
+    {
+        "agentMessage" => "agent response",
+        "userMessage" => "message",
+        "commandExecution" => "command output",
+        _ => item.Type
+    };
 
     private readonly Dictionary<string, Task<BitmapImage>> imagePreviews = [];
     private readonly SemaphoreSlim previewSlots = new(2);

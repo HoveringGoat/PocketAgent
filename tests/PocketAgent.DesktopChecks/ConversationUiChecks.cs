@@ -90,6 +90,26 @@ internal static class ConversationUiChecks
         var render = typeof(MainWindow).GetMethod("RenderTranscript", BindingFlags.NonPublic | BindingFlags.Instance)!;
         render.Invoke(window, [snapshot]);
         WaitFor(() => scroll.ScrollableHeight > 0 && NearBottom(scroll), "initial live edge", () => $"{scroll.VerticalOffset}/{scroll.ScrollableHeight}");
+        var oversizedText = new string('L', 300_001);
+        var oversized = new DisplayItem("oversized-response", "agentMessage", oversizedText, "", "completed", DateTimeOffset.Now);
+        var followUp = new DisplayItem("follow-up-response", "agentMessage", "Follow-up response", "", "completed", DateTimeOffset.Now);
+        render.Invoke(window, [snapshot with { Items = [oversized, followUp] }]);
+        window.UpdateLayout();
+        var openFullOutput = Descendants(transcript).OfType<Button>().SingleOrDefault(button =>
+            AutomationProperties.GetName(button) == "Open full output: oversized-response");
+        var copyFullOutput = Descendants(transcript).OfType<Button>().SingleOrDefault(button =>
+            AutomationProperties.GetName(button) == "Copy full output: oversized-response");
+        if (openFullOutput is null || copyFullOutput is null ||
+            !Descendants(transcript).OfType<RichTextBox>().Any(text =>
+                new TextRange(text.Document.ContentStart, text.Document.ContentEnd).Text.Contains("Preview shortened", StringComparison.Ordinal)) ||
+            !Descendants(transcript).OfType<RichTextBox>().Any(text =>
+                new TextRange(text.Document.ContentStart, text.Document.ContentEnd).Text.Contains("Follow-up response", StringComparison.Ordinal)))
+            throw new InvalidOperationException("An oversized transcript item must remain visible with preview and full-output actions after a later row arrives.");
+        copyFullOutput.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (Clipboard.GetText() != oversizedText)
+            throw new InvalidOperationException("Copy full output must preserve the complete oversized transcript item.");
+        render.Invoke(window, [snapshot]);
+        window.UpdateLayout();
         var group = transcript.Children.OfType<Expander>().Single();
         if (group.IsExpanded || !Equals(group.Header, "Agent ran 10 commands"))
             throw new InvalidOperationException("Ten routine commands should form one collapsed activity group.");
