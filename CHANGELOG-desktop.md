@@ -6,7 +6,7 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## 0.3.61 - 2026-12-18
 
-- Preserve complete long Codex responses and command output in desktop and Android conversation payloads instead of appending `[output truncated]` after the previous per-item limits.
+- Preserve complete long Codex responses and command output in desktop and Android conversation payloads instead of appending `[output truncated]` after the previous per-item limits; oversized newest desktop rows remain accessible through bounded previews with full open/copy actions.
 
 ## 0.3.60 - 2026-12-11
 
