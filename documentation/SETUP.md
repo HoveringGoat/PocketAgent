@@ -117,6 +117,12 @@ The focused external-conversation check verifies transcript refresh, active-thre
 dotnet run --project tests/PocketAgent.DesktopChecks -c Release -- --external-conversations
 ```
 
+The focused long-output check verifies that the server preserves complete assistant messages and command output in payloads:
+
+```powershell
+dotnet run --project tests/PocketAgent.DesktopChecks -c Release -- --long-output
+```
+
 The Android source check uses the pinned Gradle wrapper and JDK 17 or 21:
 
 ```powershell

@@ -4,6 +4,10 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.61 - 2026-12-18
+
+- Preserve complete long Codex responses and command output in desktop and Android conversation payloads instead of appending `[output truncated]` after the previous per-item limits.
+
 ## 0.3.60 - 2026-12-11
 
 - Include persisted Codex subagent threads, including Dot-spawned sessions, in the opt-in desktop external conversation list.
