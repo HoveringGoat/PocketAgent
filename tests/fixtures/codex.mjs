@@ -128,12 +128,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         rateLimits: {
           limitId: 'codex',
           primary: {
-            usedPercent: process.env.POCKETAGENT_FIXTURE_EXHAUSTED === '1' ? 100 : 25,
+            usedPercent: process.env.POCKETAGENT_FIXTURE_EXHAUSTED === '1'
+              ? 100
+              : process.env.POCKETAGENT_FIXTURE_USAGE_UNUSED === '1'
+                ? 0
+                : 25,
             windowDurationMins: 300,
             resetsAt:
               process.env.POCKETAGENT_FIXTURE_USAGE_WITHOUT_RESET === '1'
                 ? null
-                : Math.floor(Date.now() / 1000) + 3600,
+                : Number(process.env.POCKETAGENT_FIXTURE_USAGE_RESET_AT ?? Math.floor(Date.now() / 1000) + 3600),
           },
           secondary: {
             usedPercent: process.env.POCKETAGENT_FIXTURE_WEEKLY_EXHAUSTED === '1' ? 100 : 60,
@@ -188,7 +192,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       checkPermissions(params);
       if (
         Object.keys(params).some(
-          (key) => !['cwd', 'model', 'sandbox', 'approvalPolicy'].includes(key),
+          (key) => !['cwd', 'model', 'sandbox', 'approvalPolicy', 'ephemeral'].includes(key),
         )
       )
         throw new Error('Unexpected thread override.');
@@ -196,6 +200,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         id: randomUUID(),
         cwd: params.cwd,
         model: params.model,
+        ...(params.ephemeral === true ? { ephemeral: true } : {}),
         historyMode: 'legacy',
         turns: [],
         status: { type: 'idle' },
@@ -321,6 +326,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       const thread = threads[threadId];
       if (params.cwd !== thread.cwd) throw new Error('Turn started in the wrong folder.');
       thread.model = params.model;
+      if (thread.ephemeral) thread.reasoningEffort = params.effort;
       const text = params.input.find((item) => item.type === 'text')?.text ?? '';
       const turn = {
         id: randomUUID(),

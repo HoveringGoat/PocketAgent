@@ -33,6 +33,7 @@ public sealed class LocalStore
             CREATE TABLE IF NOT EXISTS message_deliveries (conversation_id TEXT NOT NULL, client_message_id TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL, schedule_id TEXT, error TEXT, created_at INTEGER NOT NULL, PRIMARY KEY(conversation_id,client_message_id));
             CREATE TABLE IF NOT EXISTS message_times (conversation_id TEXT NOT NULL, item_id TEXT NOT NULL, timestamp INTEGER NOT NULL, PRIMARY KEY(conversation_id,item_id));
             CREATE TABLE IF NOT EXISTS turn_times (conversation_id TEXT NOT NULL, turn_id TEXT NOT NULL, started INTEGER, completed INTEGER, duration INTEGER, PRIMARY KEY(conversation_id,turn_id));
+            CREATE TABLE IF NOT EXISTS usage_heartbeat_attempts (window_key TEXT PRIMARY KEY, attempted_at INTEGER NOT NULL);
             """;
         command.ExecuteNonQuery();
         command.CommandText = "PRAGMA table_info(conversations)";
@@ -57,6 +58,21 @@ public sealed class LocalStore
         var connection = new SqliteConnection(connectionString);
         connection.Open();
         return connection;
+    }
+
+    public bool TryClaimUsageHeartbeat(string windowKey, DateTimeOffset now)
+    {
+        using var connection = Open(); using var command = connection.CreateCommand();
+        // Keep a durable claim per reset, plus a short cooldown if the provider changes its reset timestamp.
+        command.CommandText = """
+            INSERT OR IGNORE INTO usage_heartbeat_attempts(window_key, attempted_at)
+            SELECT $window, $now
+            WHERE NOT EXISTS (SELECT 1 FROM usage_heartbeat_attempts WHERE attempted_at > $cutoff)
+            """;
+        command.Parameters.AddWithValue("$window", windowKey);
+        command.Parameters.AddWithValue("$now", now.ToUnixTimeSeconds());
+        command.Parameters.AddWithValue("$cutoff", now.AddMinutes(-5).ToUnixTimeSeconds());
+        return command.ExecuteNonQuery() == 1;
     }
 
     public MessageDelivery? Delivery(string conversationId, string clientMessageId)

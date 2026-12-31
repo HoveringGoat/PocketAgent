@@ -5,7 +5,7 @@ namespace PocketAgent;
 public sealed record UsageWindow(int RemainingPercent, DateTimeOffset? ResetsAt, long WindowMinutes);
 public sealed record UsageStatus(bool Available, UsageWindow? FiveHour, UsageWindow? Weekly, bool Exhausted, DateTimeOffset? NextResetAt, DateTimeOffset CheckedAt, string? UnavailableReason = null);
 
-public sealed class ProviderUsage(CodexConnection codex)
+public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, LocalStore store)
 {
     private readonly SemaphoreSlim gate = new(1, 1);
     private UsageStatus? current;
@@ -47,6 +47,47 @@ public sealed class ProviderUsage(CodexConnection codex)
         Volatile.Write(ref current, new(windows.Length > 0, windows.FirstOrDefault(window => window.WindowMinutes == 300),
             windows.FirstOrDefault(window => window.WindowMinutes == 10080), exhausted.Length > 0,
             resets.Length > 0 ? resets.Max() : null, DateTimeOffset.UtcNow));
+    }
+
+    public async Task TryKeepFiveHourWindowActive()
+    {
+        if (!settings.EnableHeartbeats) return;
+        var windowKey = "unknown";
+        try
+        {
+            var status = await Check();
+            var window = status.FiveHour;
+            if (!status.Available || status.Exhausted || window is null || window.RemainingPercent != 100) return;
+
+            windowKey = window.ResetsAt?.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown";
+            // Claim before dispatch. A lost acknowledgement or host restart must not replay an uncertain turn.
+            if (!store.TryClaimUsageHeartbeat(windowKey, DateTimeOffset.UtcNow)) return;
+
+            await codex.EnsureStarted();
+            var thread = await codex.Request("thread/start", CodexPermissions.Apply(settings, new
+            {
+                cwd = settings.RepositoryPath,
+                model = "gpt-5.6-luna",
+                ephemeral = true
+            }));
+            var threadId = thread.Field("thread").Text("id");
+            if (threadId.Length == 0) throw new ApiException(502, "Codex returned no heartbeat thread ID.");
+            await codex.Request("turn/start", CodexPermissions.Apply(settings, new
+            {
+                threadId,
+                cwd = settings.RepositoryPath,
+                input = new[] { new { type = "text", text = "ping", text_elements = Array.Empty<object>() } },
+                model = "gpt-5.6-luna",
+                effort = "low"
+            }, turn: true, workingDirectory: settings.RepositoryPath));
+            ServerDiagnostics.Log("heartbeat", Microsoft.Extensions.Logging.LogLevel.Information,
+                $"usage_window_started model=gpt-5.6-luna effort=low window_reset={windowKey}");
+        }
+        catch (Exception exception)
+        {
+            ServerDiagnostics.Log("heartbeat", Microsoft.Extensions.Logging.LogLevel.Warning,
+                $"usage_window_start_failed model=gpt-5.6-luna effort=low window_reset={windowKey}", exception);
+        }
     }
     private static UsageWindow? Window(JsonElement value)
     {
