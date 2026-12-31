@@ -128,7 +128,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         rateLimits: {
           limitId: 'codex',
           primary: {
-            usedPercent: process.env.POCKETAGENT_FIXTURE_EXHAUSTED === '1' ? 100 : 25,
+            usedPercent: process.env.POCKETAGENT_FIXTURE_EXHAUSTED === '1'
+              ? 100
+              : process.env.POCKETAGENT_FIXTURE_USAGE_UNUSED === '1'
+                ? 0
+                : 25,
             windowDurationMins: 300,
             resetsAt:
               process.env.POCKETAGENT_FIXTURE_USAGE_WITHOUT_RESET === '1'

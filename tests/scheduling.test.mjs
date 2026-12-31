@@ -1,6 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { startRelay, until } from './helpers.mjs';
+
+test('starts an unused five-hour window with a hidden low-cost Luna ping once', async () => {
+  const relay = await startRelay({ extraEnv: { POCKETAGENT_FIXTURE_USAGE_UNUSED: '1' } });
+  try {
+    await relay.pair();
+    await until(async () => {
+      const state = JSON.parse(await readFile(`${relay.directory}/fixture-history.json`, 'utf8'));
+      return Object.values(state).some(
+        (thread) =>
+          thread.model === 'gpt-5.6-luna' &&
+          thread.turns?.some((turn) => turn.items?.some((item) => item.content?.some((part) => part.text === 'ping'))),
+      );
+    }, 25_000);
+    const state = JSON.parse(await readFile(`${relay.directory}/fixture-history.json`, 'utf8'));
+    const heartbeatThreads = Object.values(state).filter(
+      (thread) => thread.model === 'gpt-5.6-luna',
+    );
+    assert.equal(heartbeatThreads.length, 1);
+    assert.equal(heartbeatThreads[0].turns.length, 1);
+  } finally {
+    await relay.stop();
+  }
+});
 
 test('usage failure after work started never queues a replay of the original prompt', async () => {
   const relay = await startRelay();
