@@ -220,7 +220,10 @@
           <TextBlock Text="Default working folder (new conversations can choose another)"/><DockPanel><Button DockPanel.Dock="Right" Content="Browse…" Click="BrowseRepository"/><TextBox x:Name="RepositorySetting"/></DockPanel>
           <TextBlock Text="Codex executable override (leave blank to prefer VS Code)"/><TextBox x:Name="CodexSetting"/><TextBlock x:Name="CodexResolved" Foreground="#A7BAA7" Margin="0,0,0,14" TextWrapping="Wrap"/>
           <CheckBox x:Name="UpdateCodexExtensionOnStartupSetting"><TextBlock Text="Update the VS Code Codex extension when PocketAgent starts"/></CheckBox>
-          <CheckBox x:Name="HeartbeatSetting"><TextBlock Text="Send a hidden progress update every five minutes while a conversation is working"/></CheckBox>
+          <CheckBox x:Name="HeartbeatSetting"><TextBlock Text="Send hidden conversation progress and usage-window heartbeats"/></CheckBox>
+          <TextBlock Text="Unused five-hour usage check interval (seconds)" Margin="0,4,0,2"/>
+          <TextBox x:Name="UsageWindowCheckIntervalSetting" AutomationProperties.Name="Usage window check interval in seconds" Width="120" HorizontalAlignment="Left"/>
+          <TextBlock Text="30 = every 30 seconds; 300 = every five minutes; 3600 = on the hour. Enter any 15–86400 second interval, or 0 to turn off usage checks only. Checks align to the local clock and require heartbeats enabled. Conversation progress still updates every five minutes while working." Foreground="#A7BAA7" TextWrapping="Wrap" Margin="0,0,0,8"/>
           <TextBlock x:Name="CodexUpdateStatus" Foreground="#A7BAA7" Margin="0,0,0,4" TextWrapping="Wrap"/>
           <ProgressBar x:Name="CodexUpdateProgress" Height="5" Width="150" HorizontalAlignment="Left" Margin="0,0,0,4" IsIndeterminate="True" Visibility="Collapsed" AutomationProperties.Name="Codex extension update in progress"/>
           <Button x:Name="CodexUpdateCheckButton" Content="Check for Codex extension updates now" Click="CheckCodexExtensionUpdate" HorizontalAlignment="Left" Margin="0,0,0,14"/>

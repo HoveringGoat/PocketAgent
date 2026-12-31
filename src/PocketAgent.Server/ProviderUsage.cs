@@ -10,7 +10,7 @@ public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, 
     private readonly SemaphoreSlim gate = new(1, 1);
     private UsageStatus? current;
     private bool authenticationModeUnsupported;
-    public async Task<UsageStatus> Check(bool force = false)
+    public async Task<UsageStatus> Check(bool force = false, bool refreshCached = false)
     {
         await gate.WaitAsync();
         try
@@ -18,7 +18,7 @@ public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, 
             if (force) authenticationModeUnsupported = false;
             var cached = Volatile.Read(ref current);
             if (!force && authenticationModeUnsupported && cached is not null) return cached;
-            if (!force && cached is not null && DateTimeOffset.UtcNow - cached.CheckedAt < TimeSpan.FromSeconds(20)) return cached;
+            if (!force && !refreshCached && cached is not null && DateTimeOffset.UtcNow - cached.CheckedAt < TimeSpan.FromSeconds(20)) return cached;
             try
             {
                 await codex.EnsureStarted();
@@ -51,11 +51,11 @@ public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, 
 
     public async Task TryKeepFiveHourWindowActive()
     {
-        if (!settings.EnableHeartbeats) return;
+        if (!settings.EnableHeartbeats || settings.UsageWindowCheckIntervalSeconds == 0) return;
         var windowKey = "unknown";
         try
         {
-            var status = await Check();
+            var status = await Check(refreshCached: true);
             var window = status.FiveHour;
             if (!status.Available || status.Exhausted || window is null || window.RemainingPercent != 100) return;
 

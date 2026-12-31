@@ -22,6 +22,7 @@ public sealed class HostSettings
     public string DirectOrigin { get; set; } = "";
     public bool PinnedCertificate { get; set; }
     public bool EnableHeartbeats { get; set; } = true;
+    public int UsageWindowCheckIntervalSeconds { get; set; } = 30;
     public string PermissionMode { get; set; } = "inherit";
     public string[] CodexArguments { get; set; } = [];
     public RelaySettings Relay { get; set; } = new();
@@ -42,6 +43,8 @@ public sealed class HostSettings
 
     public void Validate(bool requireRepository = true, bool creatingCertificate = false)
     {
+        if (UsageWindowCheckIntervalSeconds != 0 && (UsageWindowCheckIntervalSeconds is < 15 or > 86400))
+            throw new InvalidOperationException("Usage window check interval must be 0 (off) or 15–86400 seconds.");
         if (PermissionMode is not ("inherit" or "ask" or "full-access"))
             throw new InvalidOperationException("PermissionMode must be inherit, ask, or full-access.");
         if (DataDirectory.Length == 0)

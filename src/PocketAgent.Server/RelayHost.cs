@@ -59,6 +59,7 @@ public static class RelayHost
         builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<ScheduledMessages>());
         builder.Services.AddHostedService<ConversationMaintenance>();
         builder.Services.AddHostedService<HeartbeatService>();
+        builder.Services.AddHostedService<UsageHeartbeatService>();
         builder.Services.AddSingleton<RelayRemoteHostService>();
         builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<RelayRemoteHostService>());
         builder.Services.AddSingleton<RelayNode>();

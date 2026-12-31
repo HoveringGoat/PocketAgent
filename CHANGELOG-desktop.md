@@ -4,6 +4,10 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.63 - 2026-12-31
+
+- Configure the unused five-hour usage-window check interval in Codex settings, including clock-aligned hourly checks or turning off only this check. Conversation heartbeats are unchanged.
+
 ## 0.3.62 - 2026-12-31
 
 - With heartbeats enabled, start an entirely unused five-hour usage window with a low-effort hidden Luna ping. Keep the provider thread ephemeral and persist each attempted reset window before dispatch so restarting the desktop does not repeat it.
