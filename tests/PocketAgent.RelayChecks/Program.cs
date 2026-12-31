@@ -9,8 +9,18 @@ using PocketAgent;
 
 internal static class Program
 {
-    public static async Task<int> Main()
+    public static async Task<int> Main(string[] args)
     {
+        // Simulate an older host holding the Windows runtime lock without constructing or migrating its database.
+        if (args is ["--hold-host-lease", var directory])
+        {
+            using var lease = new FileStream(Path.Combine(directory, "host.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            Console.WriteLine("lease-ready");
+            Console.Out.Flush();
+            Console.ReadLine();
+            return 0;
+        }
+
         var enrollment = RelayEnrollment.Create(new Uri("wss://relay.example.test/relay"));
         var decodedEnrollment = RelayEnrollment.Parse(enrollment.ToPairingString());
         if (decodedEnrollment != enrollment) throw new InvalidOperationException("Relay enrollment pairing did not round-trip.");
