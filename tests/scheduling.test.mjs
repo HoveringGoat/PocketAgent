@@ -19,6 +19,7 @@ test('starts an unused five-hour window with a hidden low-cost Luna ping once ac
     POCKETAGENT_FIXTURE_USAGE_UNUSED: '1',
     POCKETAGENT_FIXTURE_USAGE_RESET_AT: String(Math.floor(Date.now() / 1000) + 3600),
     PocketAgent__EnableHeartbeats: 'true',
+    PocketAgent__UsageWindowCheckIntervalSeconds: '15',
   };
   let relay = await startRelay({ extraEnv });
   try {
@@ -52,6 +53,26 @@ test('an unused five-hour window does not trigger a ping when heartbeats are dis
     extraEnv: {
       POCKETAGENT_FIXTURE_USAGE_UNUSED: '1',
       PocketAgent__EnableHeartbeats: 'false',
+      PocketAgent__UsageWindowCheckIntervalSeconds: '15',
+    },
+  });
+  try {
+    await relay.pair();
+    const usage = await (await relay.request('/usage')).json();
+    assert.equal(usage.fiveHour.remainingPercent, 100);
+    await delay(17_000);
+    assert.deepEqual(await heartbeatThreads(relay), []);
+  } finally {
+    await relay.stop();
+  }
+});
+
+test('an unused five-hour window does not trigger a ping with only usage checks turned off', async () => {
+  const relay = await startRelay({
+    extraEnv: {
+      POCKETAGENT_FIXTURE_USAGE_UNUSED: '1',
+      PocketAgent__EnableHeartbeats: 'true',
+      PocketAgent__UsageWindowCheckIntervalSeconds: '0',
     },
   });
   try {

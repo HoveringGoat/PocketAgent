@@ -106,6 +106,7 @@ public partial class MainWindow : Window
         UpdateComposerShortcutHelp();
         transcriptWheelTimer.Tick += AnimateTranscriptWheel;
         HeartbeatSetting.IsChecked = settings.Host.EnableHeartbeats;
+        UsageWindowCheckIntervalSetting.Text = settings.Host.UsageWindowCheckIntervalSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
         AddressSetting.Text = settings.Host.ListenAddress;
         PortSetting.Text = settings.Host.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         CertificateSetting.Text = settings.Host.CertificatePath;
@@ -264,6 +265,7 @@ public partial class MainWindow : Window
                 DirectOrigin = DirectOriginSetting.Text.Trim(),
                 PinnedCertificate = settings.Host.PinnedCertificate && CertificateSetting.Text.Trim() == settings.Host.CertificatePath,
                 EnableHeartbeats = HeartbeatSetting.IsChecked == true,
+                UsageWindowCheckIntervalSeconds = int.Parse(UsageWindowCheckIntervalSetting.Text.Trim(), System.Globalization.CultureInfo.InvariantCulture),
                 PermissionMode = PermissionModeSetting.SelectedValue as string ?? "inherit",
                 DataDirectory = DesktopSettings.DirectoryPath,
                 Relay = ReadRelaySettings(removeRelayEnrollment)

@@ -23,6 +23,12 @@ internal static class Program
         SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
         try
         {
+            UsageHeartbeatChecks.Run();
+            if (Environment.GetCommandLineArgs().Contains("--usage-heartbeat", StringComparer.OrdinalIgnoreCase))
+            {
+                UsageHeartbeatChecks.VerifyWindow();
+                return 0;
+            }
             if (Environment.GetCommandLineArgs().Contains("--reasoning-picker", StringComparer.OrdinalIgnoreCase))
             {
                 ReasoningPickerChecks.Run();
