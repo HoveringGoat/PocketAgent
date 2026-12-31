@@ -4,6 +4,11 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.62 - 2026-12-31
+
+- With heartbeats enabled, start an entirely unused five-hour usage window with a low-effort hidden Luna ping. Keep the provider thread ephemeral and persist each attempted reset window before dispatch so restarting the desktop does not repeat it.
+- Skip the ping when heartbeats are disabled or provider usage is exhausted.
+
 ## 0.3.61 - 2026-12-18
 
 - Preserve complete long Codex responses and command output in desktop and Android conversation payloads instead of appending `[output truncated]` after the previous per-item limits; oversized newest desktop rows remain accessible through bounded previews with full open/copy actions.
