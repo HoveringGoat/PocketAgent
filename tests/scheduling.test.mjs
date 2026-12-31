@@ -1,26 +1,65 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { startRelay, until } from './helpers.mjs';
 
-test('starts an unused five-hour window with a hidden low-cost Luna ping once', async () => {
-  const relay = await startRelay({ extraEnv: { POCKETAGENT_FIXTURE_USAGE_UNUSED: '1' } });
+async function heartbeatThreads(relay) {
+  try {
+    const state = JSON.parse(await readFile(relay.directory + '/fixture-history.json', 'utf8'));
+    return Object.values(state).filter((thread) => thread.model === 'gpt-5.6-luna');
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+test('starts an unused five-hour window with a hidden low-cost Luna ping once across restart', async () => {
+  const extraEnv = {
+    POCKETAGENT_FIXTURE_USAGE_UNUSED: '1',
+    POCKETAGENT_FIXTURE_USAGE_RESET_AT: String(Math.floor(Date.now() / 1000) + 3600),
+    PocketAgent__EnableHeartbeats: 'true',
+  };
+  let relay = await startRelay({ extraEnv });
   try {
     await relay.pair();
-    await until(async () => {
-      const state = JSON.parse(await readFile(`${relay.directory}/fixture-history.json`, 'utf8'));
-      return Object.values(state).some(
-        (thread) =>
-          thread.model === 'gpt-5.6-luna' &&
-          thread.turns?.some((turn) => turn.items?.some((item) => item.content?.some((part) => part.text === 'ping'))),
-      );
-    }, 25_000);
-    const state = JSON.parse(await readFile(`${relay.directory}/fixture-history.json`, 'utf8'));
-    const heartbeatThreads = Object.values(state).filter(
-      (thread) => thread.model === 'gpt-5.6-luna',
-    );
-    assert.equal(heartbeatThreads.length, 1);
-    assert.equal(heartbeatThreads[0].turns.length, 1);
+    await until(async () => (await heartbeatThreads(relay)).some((thread) =>
+      thread.turns?.some((turn) => turn.items?.some((item) => item.content?.some((part) => part.text === 'ping'))),
+    ), 25_000);
+    const threads = await heartbeatThreads(relay);
+    assert.equal(threads.length, 1);
+    assert.equal(threads[0].turns.length, 1);
+    assert.equal(threads[0].ephemeral, true);
+    assert.equal(threads[0].reasoningEffort, 'low');
+    assert.deepEqual(await (await relay.request('/conversations')).json(), []);
+
+    const directory = relay.directory;
+    await relay.stop();
+    relay = await startRelay({ dataDirectory: directory, extraEnv });
+    await relay.pair();
+    // The fixture continues to report 100%, with the identical reset timestamp.
+    // Allow the restarted worker's first 15-second tick to attempt its claim.
+    await delay(17_000);
+    assert.equal((await heartbeatThreads(relay)).length, 1);
+    assert.equal((await heartbeatThreads(relay))[0].turns.length, 1);
+  } finally {
+    await relay.stop();
+  }
+});
+
+test('an unused five-hour window does not trigger a ping when heartbeats are disabled', async () => {
+  const relay = await startRelay({
+    extraEnv: {
+      POCKETAGENT_FIXTURE_USAGE_UNUSED: '1',
+      PocketAgent__EnableHeartbeats: 'false',
+    },
+  });
+  try {
+    await relay.pair();
+    const usage = await (await relay.request('/usage')).json();
+    assert.equal(usage.fiveHour.remainingPercent, 100);
+    await delay(17_000);
+    assert.deepEqual(await heartbeatThreads(relay), []);
   } finally {
     await relay.stop();
   }

@@ -47,6 +47,8 @@ internal static class ExternalConversationChecks
         }));
         var previousFixtureState = Environment.GetEnvironmentVariable("POCKETAGENT_FIXTURE_STATE");
         Environment.SetEnvironmentVariable("POCKETAGENT_FIXTURE_STATE", statePath);
+        var previousUnused = Environment.GetEnvironmentVariable("POCKETAGENT_FIXTURE_USAGE_UNUSED");
+        Environment.SetEnvironmentVariable("POCKETAGENT_FIXTURE_USAGE_UNUSED", "1");
         var node = FindNode();
         var host = new HostSettings
         {
@@ -63,7 +65,16 @@ internal static class ExternalConversationChecks
             await app.StartAsync().ConfigureAwait(false);
             var service = app.Services.GetRequiredService<Conversations>();
             var connection = app.Services.GetRequiredService<CodexConnection>();
-            var summary = (await service.ListExternal().ConfigureAwait(false)).Single(row => row.Id == threadId);
+            await app.Services.GetRequiredService<ProviderUsage>().TryKeepFiveHourWindowActive().ConfigureAwait(false);
+            var providerThreads = (await connection.Request("thread/list", new { sourceKinds = new[] { "vscode" } }).ConfigureAwait(false))
+                .GetProperty("data").EnumerateArray().ToArray();
+            var hidden = providerThreads.Single(row => row.GetProperty("model").GetString() == "gpt-5.6-luna");
+            if (!hidden.GetProperty("ephemeral").GetBoolean())
+                throw new InvalidOperationException("A usage heartbeat must be ephemeral.");
+            var external = await service.ListExternal().ConfigureAwait(false);
+            if (external.Any(row => row.Id == hidden.GetProperty("id").GetString()) || (await service.List().ConfigureAwait(false)).Length != 0)
+                throw new InvalidOperationException("A usage heartbeat leaked into client-visible conversations.");
+            var summary = external.Single(row => row.Id == threadId);
             var first = await service.GetExternal(summary).ConfigureAwait(false);
             if (!first.Items.Any(item => item.Text == "First reply"))
                 throw new InvalidOperationException("The external fixture did not load its first turn.");
@@ -98,6 +109,7 @@ internal static class ExternalConversationChecks
             await app.StopAsync().ConfigureAwait(false);
             await app.DisposeAsync().ConfigureAwait(false);
             Environment.SetEnvironmentVariable("POCKETAGENT_FIXTURE_STATE", previousFixtureState);
+            Environment.SetEnvironmentVariable("POCKETAGENT_FIXTURE_USAGE_UNUSED", previousUnused);
         }
     }
 

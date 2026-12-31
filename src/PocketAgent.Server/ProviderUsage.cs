@@ -5,13 +5,11 @@ namespace PocketAgent;
 public sealed record UsageWindow(int RemainingPercent, DateTimeOffset? ResetsAt, long WindowMinutes);
 public sealed record UsageStatus(bool Available, UsageWindow? FiveHour, UsageWindow? Weekly, bool Exhausted, DateTimeOffset? NextResetAt, DateTimeOffset CheckedAt, string? UnavailableReason = null);
 
-public sealed class ProviderUsage(CodexConnection codex, HostSettings settings)
+public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, LocalStore store)
 {
     private readonly SemaphoreSlim gate = new(1, 1);
     private UsageStatus? current;
     private bool authenticationModeUnsupported;
-    private string? heartbeatWindowKey;
-    private DateTimeOffset? heartbeatAttemptedAt;
     public async Task<UsageStatus> Check(bool force = false)
     {
         await gate.WaitAsync();
@@ -53,28 +51,24 @@ public sealed class ProviderUsage(CodexConnection codex, HostSettings settings)
 
     public async Task TryKeepFiveHourWindowActive()
     {
-        var status = await Check();
-        var window = status.FiveHour;
-        if (!status.Available || window is null || window.RemainingPercent != 100) return;
-
-        var windowKey = window.ResetsAt?.ToUnixTimeSeconds().ToString() ?? "unknown";
-        await gate.WaitAsync();
+        if (!settings.EnableHeartbeats) return;
+        var windowKey = "unknown";
         try
         {
-            var now = DateTimeOffset.UtcNow;
-            if (heartbeatWindowKey == windowKey || heartbeatAttemptedAt is { } attempted && now - attempted < TimeSpan.FromMinutes(5)) return;
-            heartbeatWindowKey = windowKey;
-            heartbeatAttemptedAt = now;
-        }
-        finally { gate.Release(); }
+            var status = await Check();
+            var window = status.FiveHour;
+            if (!status.Available || status.Exhausted || window is null || window.RemainingPercent != 100) return;
 
-        try
-        {
+            windowKey = window.ResetsAt?.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown";
+            // Claim before dispatch. A lost acknowledgement or host restart must not replay an uncertain turn.
+            if (!store.TryClaimUsageHeartbeat(windowKey, DateTimeOffset.UtcNow)) return;
+
             await codex.EnsureStarted();
             var thread = await codex.Request("thread/start", CodexPermissions.Apply(settings, new
             {
                 cwd = settings.RepositoryPath,
-                model = "gpt-5.6-luna"
+                model = "gpt-5.6-luna",
+                ephemeral = true
             }));
             var threadId = thread.Field("thread").Text("id");
             if (threadId.Length == 0) throw new ApiException(502, "Codex returned no heartbeat thread ID.");
