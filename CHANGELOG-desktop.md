@@ -4,6 +4,10 @@ This file covers the Windows desktop application and the local PocketAgent serve
 
 ## Unreleased
 
+## 0.3.64 - 2027-01-01
+
+- Add an optional daily blackout for automatic usage heartbeats, with a check when the blackout ends. Manual and scheduled messages are unchanged.
+
 ## 0.3.63 - 2026-12-31
 
 - Configure the unused five-hour usage-window check interval in Codex settings, including clock-aligned hourly checks or turning off only this check. Conversation heartbeats are unchanged.
