@@ -150,14 +150,14 @@ internal static class ExternalConversationChecks
         throw new InvalidOperationException($"External conversations must reject {operation} while they are read-only.");
     }
 
-    private static string FindNode()
+    internal static string FindNode()
     {
         foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
             var candidate = Path.Combine(directory, OperatingSystem.IsWindows() ? "node.exe" : "node");
             if (File.Exists(candidate)) return candidate;
         }
-        throw new InvalidOperationException("Node.js is required for the external conversation fixture check.");
+        throw new InvalidOperationException("Node.js is required for the Codex fixture checks.");
     }
 
     private static int FreePort()

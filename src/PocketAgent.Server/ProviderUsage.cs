@@ -5,8 +5,9 @@ namespace PocketAgent;
 public sealed record UsageWindow(int RemainingPercent, DateTimeOffset? ResetsAt, long WindowMinutes);
 public sealed record UsageStatus(bool Available, UsageWindow? FiveHour, UsageWindow? Weekly, bool Exhausted, DateTimeOffset? NextResetAt, DateTimeOffset CheckedAt, string? UnavailableReason = null);
 
-public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, LocalStore store)
+public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, LocalStore store, TimeProvider? timeProvider = null)
 {
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
     private readonly SemaphoreSlim gate = new(1, 1);
     private UsageStatus? current;
     private bool authenticationModeUnsupported;
@@ -51,17 +52,20 @@ public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, 
 
     public async Task TryKeepFiveHourWindowActive()
     {
-        if (!settings.EnableHeartbeats || settings.UsageWindowCheckIntervalSeconds == 0) return;
+        if (!settings.EnableHeartbeats || settings.UsageWindowCheckIntervalSeconds == 0 ||
+            UsageHeartbeatService.IsBlackout(settings, clock.GetUtcNow())) return;
         var windowKey = "unknown";
         try
         {
             var status = await Check(refreshCached: true);
             var window = status.FiveHour;
-            if (!status.Available || status.Exhausted || window is null || window.RemainingPercent != 100) return;
+            if (!status.Available || status.Exhausted || window is null || window.RemainingPercent != 100 ||
+                UsageHeartbeatService.IsBlackout(settings, clock.GetUtcNow())) return;
 
             windowKey = window.ResetsAt?.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown";
             // Claim before dispatch. A lost acknowledgement or host restart must not replay an uncertain turn.
-            if (!store.TryClaimUsageHeartbeat(windowKey, DateTimeOffset.UtcNow)) return;
+            var claimedAt = clock.GetUtcNow();
+            if (!store.TryClaimUsageHeartbeat(windowKey, claimedAt)) return;
 
             await codex.EnsureStarted();
             var thread = await codex.Request("thread/start", CodexPermissions.Apply(settings, new
@@ -72,6 +76,12 @@ public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, 
             }));
             var threadId = thread.Field("thread").Text("id");
             if (threadId.Length == 0) throw new ApiException(502, "Codex returned no heartbeat thread ID.");
+            if (UsageHeartbeatService.IsBlackout(settings, clock.GetUtcNow()))
+            {
+                // No turn was submitted. Allow this same window to be claimed at blackout end.
+                store.ReleaseUndispatchedUsageHeartbeat(windowKey, claimedAt);
+                return;
+            }
             await codex.Request("turn/start", CodexPermissions.Apply(settings, new
             {
                 threadId,
