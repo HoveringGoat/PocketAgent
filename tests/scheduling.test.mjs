@@ -14,6 +14,37 @@ async function heartbeatThreads(relay) {
   }
 }
 
+test('usage heartbeat waits through a blackout and checks at its end off cadence', async () => {
+  const localTime = (date) =>
+    [date.getHours(), date.getMinutes(), date.getSeconds()]
+      .map((value) => String(value).padStart(2, '0'))
+      .join(':');
+  const now = Date.now();
+  const relay = await startRelay({
+    extraEnv: {
+      POCKETAGENT_FIXTURE_USAGE_UNUSED: '1',
+      PocketAgent__EnableHeartbeats: 'true',
+      PocketAgent__UsageWindowCheckIntervalSeconds: '86400',
+      PocketAgent__UsageHeartbeatBlackoutEnabled: 'true',
+      PocketAgent__UsageHeartbeatBlackoutStart: localTime(new Date(now - 60_000)),
+      PocketAgent__UsageHeartbeatBlackoutEnd: localTime(new Date(now + 8_000)),
+    },
+  });
+  try {
+    await relay.pair();
+    const usage = await (await relay.request('/usage')).json();
+    assert.equal(usage.fiveHour.remainingPercent, 100);
+    assert.deepEqual(await heartbeatThreads(relay), []);
+    await until(
+      async () => (await heartbeatThreads(relay)).some((thread) => thread.turns.length === 1),
+      20_000,
+    );
+    assert.equal((await heartbeatThreads(relay)).length, 1);
+  } finally {
+    await relay.stop();
+  }
+});
+
 test('starts an unused five-hour window with a hidden low-cost Luna ping once across restart', async () => {
   const extraEnv = {
     POCKETAGENT_FIXTURE_USAGE_UNUSED: '1',

@@ -51,13 +51,15 @@ public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, 
 
     public async Task TryKeepFiveHourWindowActive()
     {
-        if (!settings.EnableHeartbeats || settings.UsageWindowCheckIntervalSeconds == 0) return;
+        if (!settings.EnableHeartbeats || settings.UsageWindowCheckIntervalSeconds == 0 ||
+            UsageHeartbeatService.IsBlackout(settings, DateTimeOffset.UtcNow)) return;
         var windowKey = "unknown";
         try
         {
             var status = await Check(refreshCached: true);
             var window = status.FiveHour;
-            if (!status.Available || status.Exhausted || window is null || window.RemainingPercent != 100) return;
+            if (!status.Available || status.Exhausted || window is null || window.RemainingPercent != 100 ||
+                UsageHeartbeatService.IsBlackout(settings, DateTimeOffset.UtcNow)) return;
 
             windowKey = window.ResetsAt?.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown";
             // Claim before dispatch. A lost acknowledgement or host restart must not replay an uncertain turn.
@@ -72,6 +74,7 @@ public sealed class ProviderUsage(CodexConnection codex, HostSettings settings, 
             }));
             var threadId = thread.Field("thread").Text("id");
             if (threadId.Length == 0) throw new ApiException(502, "Codex returned no heartbeat thread ID.");
+            if (UsageHeartbeatService.IsBlackout(settings, DateTimeOffset.UtcNow)) return;
             await codex.Request("turn/start", CodexPermissions.Apply(settings, new
             {
                 threadId,

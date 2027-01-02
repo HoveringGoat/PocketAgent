@@ -133,6 +133,10 @@ Pop-Location
 
 ## Usage and scheduled messages
 
+To anchor the five-hour window in the morning, stop the server and open **Settings → Codex**. Enable usage heartbeats and the daily blackout, then enter start and end times in 24-hour `HH:mm` format. Save and restart the server. For a 6 a.m. anchor, use `02:00`–`06:00`. The blackout is off by default and uses the desktop's local time. An end earlier than the start crosses midnight.
+
+At the end time, PocketAgent checks the provider and sends a Luna ping if the five-hour window is completely unused and quota is available. The provider controls when an active window resets. Manual messages and scheduled work can still start a window during the blackout. If the desktop sleeps through the end, the worker checks when it wakes and is outside the blackout.
+
 Usage shows the provider's five-hour and weekly windows with local reset times. If a known window is exhausted, Send queues the prompt for the reset instead of knowingly submitting a quota failure. Scheduled messages survive desktop restarts, but the desktop must be awake and running. Unknown delivery is never automatically replayed.
 
 ## Build from source
