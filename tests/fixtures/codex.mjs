@@ -8,6 +8,8 @@ const path = process.env.POCKETAGENT_FIXTURE_STATE;
 const deferEmptyThreads = process.env.POCKETAGENT_FIXTURE_DEFER_EMPTY_THREADS === '1';
 const threads = path && existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
 const pending = new Map();
+let holdUsageThread = false;
+let replyToUsageThread;
 const permissionMode = process.env.POCKETAGENT_EXPECT_PERMISSION_MODE ?? 'inherit';
 const permissions = {
   sandbox: { type: permissionMode === 'full-access' ? 'dangerFullAccess' : 'workspaceWrite' },
@@ -223,9 +225,23 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         });
       threads[thread.id] = thread;
       save();
-      reply({ thread, ...permissions });
+      if (holdUsageThread && thread.ephemeral && thread.model === 'gpt-5.6-luna') {
+        holdUsageThread = false;
+        replyToUsageThread = () => reply({ thread, ...permissions });
+      } else {
+        reply({ thread, ...permissions });
+      }
       break;
     }
+    case 'fixture/hold-usage-thread':
+      holdUsageThread = true;
+      reply({});
+      break;
+    case 'fixture/release-usage-thread':
+      replyToUsageThread?.();
+      replyToUsageThread = undefined;
+      reply({});
+      break;
     case 'thread/list':
       {
         const sourceKinds = Array.isArray(params.sourceKinds) && params.sourceKinds.length

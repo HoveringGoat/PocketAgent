@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -6,6 +7,81 @@ using PocketAgent.Desktop;
 
 internal static class UsageHeartbeatChecks
 {
+    public static async Task VerifyDispatchAcrossBlackout(string root)
+    {
+        var directory = Path.Combine(root, ".local", "usage-blackout-" + Guid.NewGuid().ToString("N"));
+        var settings = new HostSettings
+        {
+            DataDirectory = directory,
+            RepositoryPath = root,
+            CodexExecutable = ExternalConversationChecks.FindNode(),
+            CodexArguments = [Path.Combine(root, "tests", "fixtures", "codex.mjs")],
+            UsageHeartbeatBlackoutEnabled = true,
+            UsageWindowCheckIntervalSeconds = 86400
+        };
+        settings.Validate();
+        var before = new DateTime(2027, 1, 15, 1, 59, 0);
+        var clock = new BlackoutClock(new DateTimeOffset(before, TimeZoneInfo.Local.GetUtcOffset(before)));
+        var fixture = new Dictionary<string, string>
+        {
+            ["POCKETAGENT_FIXTURE_USAGE_UNUSED"] = "1",
+            ["POCKETAGENT_FIXTURE_USAGE_RESET_AT"] = clock.GetUtcNow().AddHours(9).ToUnixTimeSeconds().ToString()
+        };
+        var previous = fixture.Keys.ToDictionary(key => key, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var (key, value) in fixture) Environment.SetEnvironmentVariable(key, value);
+            await using var codex = new CodexConnection(settings);
+            var usage = new ProviderUsage(codex, settings, new LocalStore(settings), clock);
+            await codex.EnsureStarted();
+            await codex.Request("fixture/hold-usage-thread", new { });
+            var pending = usage.TryKeepFiveHourWindowActive();
+            await WaitForPreparedThread(codex);
+            clock.Now = clock.Now.AddMinutes(1);
+            await codex.Request("fixture/release-usage-thread", new { });
+            await pending.WaitAsync(TimeSpan.FromSeconds(5));
+            await usage.TryKeepFiveHourWindowActive();
+            if ((await UsageThreads(codex)).Single().GetProperty("turns").GetArrayLength() != 0)
+                throw new InvalidOperationException("A ping was sent inside the blackout.");
+
+            var end = UsageHeartbeatService.NextCheckAt(clock.Now, settings, TimeZoneInfo.Local);
+            if (TimeZoneInfo.ConvertTime(end, TimeZoneInfo.Local).TimeOfDay != TimeSpan.FromHours(6))
+                throw new InvalidOperationException("The blackout end must override the once-daily poll.");
+            clock.Now = end;
+            await usage.TryKeepFiveHourWindowActive();
+            clock.Now = end.AddMinutes(6);
+            await usage.TryKeepFiveHourWindowActive();
+            var turns = (await UsageThreads(codex))
+                .SelectMany(thread => thread.GetProperty("turns").EnumerateArray()).ToArray();
+            if (turns.Length != 1 ||
+                turns[0].GetProperty("items")[0].GetProperty("content")[0].GetProperty("text").GetString() != "ping")
+                throw new InvalidOperationException("Expected exactly one ping after blackout for the same reset key.");
+            Console.WriteLine("PASS blackout transition sends exactly one ping after the end for the same window.");
+        }
+        finally
+        {
+            foreach (var (key, value) in previous) Environment.SetEnvironmentVariable(key, value);
+        }
+    }
+
+    private static async Task WaitForPreparedThread(CodexConnection codex)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while ((await UsageThreads(codex)).Length == 0)
+            await Task.Delay(10, timeout.Token);
+    }
+
+    private static async Task<JsonElement[]> UsageThreads(CodexConnection codex) =>
+        (await codex.Request("thread/list", new { sourceKinds = new[] { "vscode" } }))
+            .GetProperty("data").EnumerateArray()
+            .Where(thread => thread.Text("model") == "gpt-5.6-luna").ToArray();
+
+    private sealed class BlackoutClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now.ToUniversalTime();
+    }
+
     public static void Run()
     {
         var offset = TimeSpan.FromMinutes(330);

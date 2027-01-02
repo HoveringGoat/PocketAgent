@@ -26,6 +26,7 @@ internal static class Program
             UsageHeartbeatChecks.Run();
             if (Environment.GetCommandLineArgs().Contains("--usage-heartbeat", StringComparer.OrdinalIgnoreCase))
             {
+                Task.Run(() => UsageHeartbeatChecks.VerifyDispatchAcrossBlackout(root)).GetAwaiter().GetResult();
                 UsageHeartbeatChecks.VerifyWindow();
                 return 0;
             }

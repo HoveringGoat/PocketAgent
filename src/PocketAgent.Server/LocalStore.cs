@@ -75,6 +75,16 @@ public sealed class LocalStore
         return command.ExecuteNonQuery() == 1;
     }
 
+    internal void ReleaseUndispatchedUsageHeartbeat(string windowKey, DateTimeOffset claimedAt)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "DELETE FROM usage_heartbeat_attempts WHERE window_key=$window AND attempted_at=$claimedAt";
+        command.Parameters.AddWithValue("$window", windowKey);
+        command.Parameters.AddWithValue("$claimedAt", claimedAt.ToUnixTimeSeconds());
+        command.ExecuteNonQuery();
+    }
+
     public MessageDelivery? Delivery(string conversationId, string clientMessageId)
     {
         using var connection = Open(); using var command = connection.CreateCommand();
